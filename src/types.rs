@@ -10,6 +10,7 @@
 use crate::player::VideoPlayer;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -67,7 +68,7 @@ pub enum AssetKind {
     Spout, // 第2段階：Spout 受信ソース
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DeckSide {
     A,
     B,
@@ -420,6 +421,42 @@ impl SceneData {
     }
 }
 
+impl SceneData {
+    pub fn deck(&self, side: DeckSide) -> &DeckData {
+        match side {
+            DeckSide::A => &self.deck_a,
+            DeckSide::B => &self.deck_b,
+        }
+    }
+
+    pub fn deck_mut(&mut self, side: DeckSide) -> &mut DeckData {
+        match side {
+            DeckSide::A => &mut self.deck_a,
+            DeckSide::B => &mut self.deck_b,
+        }
+    }
+
+    // シーン内（A/B 両方）に Solo のトラックが1本でもあるか
+    pub fn any_solo(&self) -> bool {
+        self.deck_a
+            .tracks
+            .iter()
+            .chain(self.deck_b.tracks.iter())
+            .any(|t| t.solo)
+    }
+
+    // Mute (M) / Solo (S) の共通判定。描画・再生・UI の暗転表示は全部これを使う
+    //   Mute なら非表示
+    //   どこかに Solo があれば、Solo のトラックだけ表示（Solo はシーン全体で判定）
+    pub fn is_track_visible(&self, side: DeckSide, track: usize) -> bool {
+        let t = &self.deck(side).tracks[track];
+        if t.mute {
+            return false;
+        }
+        !self.any_solo() || t.solo
+    }
+}
+
 impl Default for DeckData {
     fn default() -> Self {
         Self {
@@ -519,6 +556,7 @@ pub struct Runtime {
     pub main_out: Option<egui::TextureHandle>, // メインアウトの1フレーム
     pub a_out: Option<egui::TextureHandle>,    // A アウトの1フレーム
     pub b_out: Option<egui::TextureHandle>,    // B アウトの1フレーム
+    pub thumbnails: HashMap<AssetId, egui::TextureHandle>, // 素材サムネイルの置き場
 }
 
 // Standby は最大1つ（Active は Project.active_scene が持つ）
