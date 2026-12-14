@@ -20,9 +20,32 @@ use std::sync::mpsc::Receiver;
 const TOP_HEIGHT: f32 = 230.0;
 const PALETTE_WIDTH: f32 = 230.0;
 const FADER_WIDTH: f32 = 56.0;
-const TRACK_HEAD_WIDTH: f32 = 150.0;
-const BLOCK_SIZE: egui::Vec2 = egui::vec2(64.0, 36.0);
-const ROW_HEIGHT: f32 = 48.0;
+// Deck（1トラック = [LIVE サムネ] [操作カード] [ブロック × n]）
+// 大きさは固定。全画面で「縦に約5トラック・横に約5ブロック」見える大きさ。
+// ウィンドウを小さくしたら見える数が減ってスクロールになる（サムネは小さくならない）
+//   目安：1472×920（2944×1840 の 200% 表示）の全画面で Deck 1つが約 575×550
+//   参考画像（2944×1730 の 200% 表示）から測った大きさ。ブロックは 16:9
+const LIVE_SIZE: egui::Vec2 = egui::vec2(42.0, 30.0); // 左端：今流れている素材のサムネ（行の上寄せ）
+const CARD_SIZE: egui::Vec2 = egui::vec2(112.0, 60.0); // 操作カード（3段：ボタン / Opacity / blend＋鍵）
+const BLOCK_SIZE: egui::Vec2 = egui::vec2(82.0, 46.0); // 16:9
+const BTN: f32 = 16.0; // S / M / ■ / C / 鍵 ボタンの一辺
+const CARD_PAD: f32 = 3.0; // カードの内側の余白
+const COL_HEADER_H: f32 = 22.0; // ブロック番号 1 2 3 … の行
+const DECK_GAP: f32 = 4.0;
+const C_HOLD_SECS: f64 = 0.5; // C ボタンの長押し時間
+
+// Deck の配色
+const C_DECK_BG: egui::Color32 = egui::Color32::from_rgb(12, 12, 16);
+const C_CARD_BG: egui::Color32 = egui::Color32::from_rgb(18, 18, 22);
+const C_CARD_LINE: egui::Color32 = egui::Color32::from_rgb(48, 48, 54);
+const C_BLOCK_BG: egui::Color32 = egui::Color32::from_rgb(8, 8, 10);
+const C_BTN: egui::Color32 = egui::Color32::from_rgb(52, 52, 56);
+const C_OPACITY: egui::Color32 = egui::Color32::from_rgb(126, 206, 148);
+const C_HANDLE_LINE: egui::Color32 = egui::Color32::from_rgb(240, 120, 90);
+const C_SOLO: egui::Color32 = egui::Color32::from_rgb(220, 170, 40);
+const C_MUTE: egui::Color32 = egui::Color32::from_rgb(200, 70, 70);
+const C_ACTIVE: egui::Color32 = egui::Color32::from_rgb(255, 170, 0);
+const C_SELECT: egui::Color32 = egui::Color32::from_rgb(120, 180, 255);
 
 pub struct GiockieTestApp {
     // ---- 保存する ----
@@ -36,7 +59,9 @@ pub struct GiockieTestApp {
     pub thumbnails: HashMap<AssetId, egui::TextureHandle>, // 素材サムネイルの置き場
     pub clock: ClockEngine,
     pub beat: BeatClock,
-    pub play: PlayManager,
+    pub play: PlayManager,                  // Active シーンのプレイヤー群
+    pub standby_play: Option<PlayManager>,  // Standby で先読み済みのプレイヤー群（S 点灯中だけ Some）
+    pub preview: HashMap<DeckSide, egui::TextureHandle>, // Step 0 の仮表示（Step 1 で VjRenderer に置き換え）
     pub outputs: RenderOutputs,
     pub status_text: String,
 }
@@ -61,6 +86,8 @@ impl Default for GiockieTestApp {
             clock: ClockEngine::new(),
             beat: BeatClock::default(),
             play: PlayManager::new(),
+            standby_play: None,
+            preview: HashMap::new(),
             outputs: RenderOutputs::default(),
             status_text: "Ready".to_owned(),
         }
@@ -148,6 +175,148 @@ fn stepper(ui: &mut egui::Ui, label: &str, value: &mut u8, min: u8, max: u8) {
     if ui.small_button("+").clicked() && *value < max {
         *value += 1;
     }
+}
+
+// 角丸の四角いボタン（S / M / ■ / C / 鍵）。on のときは on_color で塗る
+fn square_button(ui: &mut egui::Ui, text: &str, size: f32, on: bool, on_color: egui::Color32) -> egui::Response {
+    let (fill, fg) = if on {
+        (on_color, egui::Color32::BLACK)
+    } else {
+        (C_BTN, egui::Color32::from_gray(140))
+    };
+    ui.add_sized(
+        [size, size],
+        egui::Button::new(egui::RichText::new(text).size(size * 0.6).color(fg).strong())
+            .fill(fill)
+            .corner_radius(4.0),
+    )
+}
+
+// C ボタン：C_HOLD_SECS 秒押し続けると true（押している間は下から色が溜まっていく）
+fn hold_button(ui: &mut egui::Ui, text: &str, size: f32) -> bool {
+    let r = square_button(ui, text, size, false, C_BTN);
+    let id = r.id.with("hold_start");
+    let now = ui.input(|i| i.time);
+    if !r.is_pointer_button_down_on() {
+        ui.data_mut(|d| d.remove::<f64>(id));
+        return false;
+    }
+    let start = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || now));
+    if start.is_nan() {
+        return false; // 発火済み。指を離すまで何もしない
+    }
+    let t = ((now - start) / C_HOLD_SECS).clamp(0.0, 1.0) as f32;
+    let fill = egui::Rect::from_min_max(
+        egui::pos2(r.rect.left(), egui::lerp(r.rect.bottom()..=r.rect.top(), t)),
+        r.rect.max,
+    );
+    ui.painter().rect_filled(fill, 4.0, C_MUTE.gamma_multiply(0.6));
+    ui.painter().text(r.rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size * 0.6), egui::Color32::WHITE);
+    if t >= 1.0 {
+        ui.data_mut(|d| d.insert_temp(id, f64::NAN));
+        return true;
+    }
+    ui.ctx().request_repaint();
+    false
+}
+
+// ドラッグ用の「⠿」マーク（フォントに頼らず点で描く）
+fn paint_grip(painter: &egui::Painter, pos: egui::Pos2) {
+    for row in 0..3 {
+        for col in 0..2 {
+            let c = pos + egui::vec2(col as f32 * 4.0, row as f32 * 4.0);
+            painter.circle_filled(c, 1.2, egui::Color32::from_gray(200));
+        }
+    }
+}
+
+// 鍵のマーク。closed = true で閉じた鍵、false で開いた鍵（つるの右側が外れている）
+fn paint_lock_icon(painter: &egui::Painter, c: egui::Pos2, closed: bool) {
+    let col = if closed { egui::Color32::BLACK } else { egui::Color32::from_gray(170) };
+    let stroke = egui::Stroke::new(1.3, col);
+    let body = egui::Rect::from_center_size(c + egui::vec2(0.0, 2.0), egui::vec2(8.0, 6.0));
+    // つる（半円）。閉じている時は本体の真上、開いている時は左にずらす
+    let center = if closed { c + egui::vec2(0.0, -1.0) } else { c + egui::vec2(-0.5, -3.0) };
+    let pts: Vec<egui::Pos2> = (0..=12)
+        .map(|i| {
+            let a = std::f32::consts::PI + i as f32 * std::f32::consts::PI / 12.0;
+            center + egui::vec2(a.cos(), a.sin()) * 2.8
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, stroke));
+    if closed {
+        painter.rect_filled(body, 1.5, col);
+    } else {
+        painter.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Middle);
+        painter.line_segment([c + egui::vec2(-3.3, -3.0), c + egui::vec2(-3.3, -1.0)], stroke);
+    }
+}
+
+// サムネを縦横比を保ったまま枠の中に収めて描く（余白は黒のまま）
+fn paint_thumb_fit(ui: &egui::Ui, tex: &egui::TextureHandle, area: egui::Rect) {
+    let [w, h] = tex.size();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let scale = (area.width() / w as f32).min(area.height() / h as f32);
+    let rect = egui::Rect::from_center_size(area.center(), egui::vec2(w as f32, h as f32) * scale);
+    egui::Image::new((tex.id(), rect.size()))
+        .corner_radius(3.0)
+        .paint_at(ui, rect);
+}
+
+// トラック並べ替え（六点ドラッグ）の荷物
+#[derive(Clone, Copy)]
+struct TrackDrag {
+    side: DeckSide,
+    from: usize,
+}
+
+// 緑の Opacity バー。右端の縦長つまみをドラッグ／バーをクリックで値を変える
+fn opacity_bar(ui: &mut egui::Ui, value: &mut f32, width: f32, height: f32) -> egui::Response {
+    let bar_h = (height * 0.55).round();
+    let handle = egui::vec2(height * 0.85, height);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, handle.y), egui::Sense::click_and_drag());
+
+    // つまみの中心が動ける範囲
+    let x_min = rect.left() + handle.x / 2.0;
+    let x_max = rect.right() - handle.x / 2.0;
+    if ui.is_enabled()
+        && let Some(p) = resp.interact_pointer_pos()
+        && (resp.dragged() || resp.clicked())
+    {
+        *value = ((p.x - x_min) / (x_max - x_min)).clamp(0.0, 1.0);
+    }
+    let v = value.clamp(0.0, 1.0);
+    let hx = egui::lerp(x_min..=x_max, v);
+
+    let painter = ui.painter();
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), rect.center().y - bar_h / 2.0),
+        egui::pos2(rect.right() - handle.x / 2.0, rect.center().y + bar_h / 2.0),
+    );
+    painter.rect_filled(bar, bar_h / 2.0, egui::Color32::from_gray(40));
+    let filled = egui::Rect::from_min_max(bar.min, egui::pos2(hx.max(bar.left() + bar_h), bar.max.y));
+    painter.rect_filled(filled, bar_h / 2.0, C_OPACITY);
+    // 目盛り
+    let tick = egui::Stroke::new(1.0, egui::Color32::from_black_alpha(40));
+    for i in 1..10 {
+        let x = egui::lerp(bar.left()..=bar.right(), i as f32 / 10.0);
+        if x < filled.right() {
+            painter.line_segment([egui::pos2(x, bar.top() + 2.0), egui::pos2(x, bar.bottom() - 2.0)], tick);
+        }
+    }
+    // つまみ
+    let h_rect = egui::Rect::from_center_size(egui::pos2(hx, rect.center().y), handle);
+    painter.rect_filled(h_rect, 5.0, egui::Color32::from_rgb(44, 42, 56));
+    painter.rect_stroke(h_rect, 5.0, egui::Stroke::new(1.0, egui::Color32::from_gray(80)), egui::StrokeKind::Inside);
+    let inset = handle.x * 0.25;
+    painter.line_segment(
+        [egui::pos2(h_rect.left() + inset, h_rect.center().y), egui::pos2(h_rect.right() - inset, h_rect.center().y)],
+        egui::Stroke::new(2.0, C_HANDLE_LINE),
+    );
+
+    resp.on_hover_text(format!("Opacity {:.0}%", v * 100.0))
 }
 
 impl GiockieTestApp {
@@ -377,6 +546,7 @@ impl GiockieTestApp {
                 // Drop でメモリ解放
                 self.standby = None;
                 self.standby_rx = None;
+                self.standby_play = None;
             }
             if let Some(id) = clicked {
                 self.on_scene_clicked(id);
@@ -425,7 +595,8 @@ impl GiockieTestApp {
                 self.project.active_scene = id;
                 self.standby = None;
                 self.status_text = "シーンを切り替えました".to_owned();
-                // TODO(映像): Standby の PlayManager を Active に差し替える
+                // Standby で先読みしたプレイヤー群を Active に差し替える（古い方は Drop で止まる）
+                self.play = self.standby_play.take().unwrap_or_default();
             }
             Some(s) if s.scene == id => {} // 点滅中は待つ
             Some(_) => self.status_text = "先に Standby を解除してください（右クリック）".to_owned(),
@@ -437,15 +608,17 @@ impl GiockieTestApp {
         let Ok(result) = rx.try_recv() else { return };
         self.standby_rx = None;
         match result {
-            StandbyResult::Ready { scene, manager: _ } => {
+            StandbyResult::Ready { scene, manager } => {
                 if let Some(s) = &mut self.standby
                     && s.scene == scene
                 {
                     s.phase = LoadPhase::Ready;
+                    self.standby_play = Some(manager);
                 }
             }
             StandbyResult::Failed { error, .. } => {
                 self.standby = None;
+                self.standby_play = None;
                 self.status_text = format!("Standby 読み込み失敗: {error}");
             }
         }
@@ -488,34 +661,141 @@ impl GiockieTestApp {
             .map(|t| self.project.scenes[idx].is_track_visible(side, t))
             .collect();
 
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            let scene = &mut self.project.scenes[idx];
-            ui.horizontal(|ui| {
-                ui.heading(deck_name(side));
-                ui.separator();
-                stepper(ui, "track", &mut scene.visible_tracks, 1, TRACKS_PER_DECK as u8);
-                ui.separator();
-                stepper(ui, "block", &mut scene.visible_slots, 1, SLOTS_PER_TRACK as u8);
-            });
-            ui.separator();
+        egui::Frame::new()
+            .fill(C_DECK_BG)
+            .stroke(egui::Stroke::new(1.0, C_CARD_LINE))
+            .corner_radius(8.0)
+            .inner_margin(6.0)
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                // 親が横並び（horizontal_top）なので、Deck の中は縦に積む
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(DECK_GAP, DECK_GAP);
+                let scene = &mut self.project.scenes[idx];
 
-            let n_tracks = scene.visible_tracks as usize;
-            egui::ScrollArea::both()
-                .id_salt(("deck", side))
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    for t in 0..n_tracks {
-                        self.track_row(ui, side, t, visible[t]);
-                    }
+                // ---- 「DECK A」バッジ ＋ track / block の数 ----
+                ui.horizontal(|ui| {
+                    let title = match side {
+                        DeckSide::A => "D E C K  A",
+                        DeckSide::B => "D E C K  B",
+                    };
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(28, 30, 38))
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(6, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(title)
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(200, 215, 235)),
+                            );
+                        });
+                    ui.add_space(12.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    stepper(ui, "track", &mut scene.visible_tracks, 1, TRACKS_PER_DECK as u8);
+                    ui.add_space(8.0);
+                    stepper(ui, "block", &mut scene.visible_slots, 1, SLOTS_PER_TRACK as u8);
                 });
-        });
+
+                let n_tracks = scene.visible_tracks as usize;
+                let n_slots = scene.visible_slots as usize;
+                egui::ScrollArea::both()
+                    .id_salt(("deck", side))
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        // ---- 見出し行：LIVE ｜ 1 2 3 … ----
+                        ui.horizontal(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(LIVE_SIZE.x + DECK_GAP + CARD_SIZE.x, COL_HEADER_H),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().text(
+                                rect.left_center() + egui::vec2(LIVE_SIZE.x / 2.0, 0.0),
+                                egui::Align2::CENTER_CENTER,
+                                "LIVE",
+                                egui::FontId::proportional(10.0),
+                                egui::Color32::from_gray(110),
+                            );
+                            for s in 0..n_slots {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(BLOCK_SIZE.x, COL_HEADER_H),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(rect, 4.0, egui::Color32::from_rgb(36, 36, 40));
+                                ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(1.0, C_CARD_LINE), egui::StrokeKind::Inside);
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    (s + 1).to_string(),
+                                    egui::FontId::proportional(11.0),
+                                    egui::Color32::from_gray(150),
+                                );
+                            }
+                        });
+
+                        // ---- トラック1が一番上 ----
+                        let mut rows = Vec::with_capacity(n_tracks);
+                        for t in 0..n_tracks {
+                            rows.push(self.track_row(ui, side, t, visible[t]));
+                        }
+                        self.track_reorder_drop(ui, side, &rows);
+                    });
+                });
+            });
     }
 
-    fn track_row(&mut self, ui: &mut egui::Ui, side: DeckSide, t: usize, visible: bool) {
+    // 六点をつかんで上下に動かした時の「落とし先」の表示と、離した時の並べ替え
+    fn track_reorder_drop(&mut self, ui: &egui::Ui, side: DeckSide, rows: &[egui::Rect]) {
+        let ctx = ui.ctx();
+        let Some(drag) = egui::DragAndDrop::payload::<TrackDrag>(ctx) else { return };
+        if drag.side != side || rows.is_empty() {
+            return;
+        }
+        let Some(pos) = ctx.pointer_latest_pos() else { return };
+        let area = rows.iter().fold(rows[0], |a, r| a.union(*r)).expand(DECK_GAP);
+        if !area.x_range().contains(pos.x) {
+            return;
+        }
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+
+        // 何番目の隙間に入れるか（0 = トラック1の上）
+        let gap = rows.iter().filter(|r| r.center().y < pos.y).count();
+        let y = if gap == 0 {
+            rows[0].top() - DECK_GAP / 2.0
+        } else {
+            rows[gap - 1].bottom() + DECK_GAP / 2.0
+        };
+        ui.painter().with_clip_rect(egui::Rect::EVERYTHING).hline(
+            area.x_range(),
+            y,
+            egui::Stroke::new(3.0, C_SELECT),
+        );
+
+        if ctx.input(|i| i.pointer.any_released()) {
+            egui::DragAndDrop::clear_payload(ctx);
+            let from = drag.from;
+            let to = if from < gap { gap - 1 } else { gap };
+            if from != to {
+                let idx = self.active_index();
+                self.project.move_track(idx, side, from, to);
+                self.play.move_track(side, from, to);
+                if self.ui_sel.selected_deck == side {
+                    self.ui_sel.selected_track = moved_index(self.ui_sel.selected_track as usize, from, to) as u8;
+                }
+            }
+        }
+    }
+
+    // 1トラック分の行を描く。戻り値は行の範囲（並べ替えの落とし先の計算に使う）
+    fn track_row(&mut self, ui: &mut egui::Ui, side: DeckSide, t: usize, visible: bool) -> egui::Rect {
         let idx = self.active_index();
         let n_slots = self.project.scenes[idx].visible_slots as usize;
         let is_sel_track = self.ui_sel.selected_deck == side && self.ui_sel.selected_track as usize == t;
+        let locked = self.project.scenes[idx].deck(side).tracks[t].locked;
+        let dragging_me = egui::DragAndDrop::payload::<TrackDrag>(ui.ctx())
+            .is_some_and(|d| d.side == side && d.from == t);
 
         // 先に素材名とサムネを集めておく（借用の都合）
         let slot_info: Vec<(Option<AssetId>, String)> = self.project.scenes[idx].deck(side).tracks[t]
@@ -524,88 +804,175 @@ impl GiockieTestApp {
             .map(|s| (s.asset_id, s.asset_id.map(|id| self.asset_name(id)).unwrap_or_default()))
             .collect();
         let active_slot = self.project.scenes[idx].deck(side).tracks[t].active_slot();
+        let live_thumb = active_slot
+            .and_then(|s| slot_info[s].0)
+            .and_then(|id| self.thumbnails.get(&id))
+            .cloned();
 
+        let mut select_track = false;
         let mut select_slot = None;
         let mut set_asset: Option<(usize, Option<AssetId>)> = None;
 
-        ui.horizontal(|ui| {
-            ui.set_height(ROW_HEIGHT);
-            if !visible {
-                ui.multiply_opacity(0.4); // Mute / Solo で消えているトラックは暗く
+        let row = ui.horizontal_top(|ui| {
+            if !visible || dragging_me {
+                ui.multiply_opacity(0.4); // Mute / Solo で消えている・ドラッグ中のトラックは暗く
             }
 
-            // ---- 左：選択中サムネ / M S / Opacity / blend ----
-            ui.allocate_ui(egui::vec2(TRACK_HEAD_WIDTH, ROW_HEIGHT), |ui| {
-                ui.horizontal(|ui| {
-                    let thumb = active_slot
-                        .and_then(|s| slot_info[s].0)
-                        .and_then(|id| self.thumbnails.get(&id))
-                        .map(|h| h.id());
-                    let (rect, r) = ui.allocate_exact_size(egui::vec2(48.0, 27.0), egui::Sense::click());
-                    ui.painter().rect_filled(rect, 2.0, egui::Color32::BLACK);
-                    if let Some(id) = thumb {
-                        egui::Image::new((id, rect.size())).paint_at(ui, rect);
-                    }
-                    if is_sel_track {
-                        ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(2.0, egui::Color32::LIGHT_BLUE), egui::StrokeKind::Outside);
-                    }
-                    if r.clicked() {
-                        self.ui_sel.selected_deck = side;
-                        self.ui_sel.selected_track = t as u8;
-                    }
+            // ---- 左端：LIVE（今流れている素材）＋ 六点 ＋ トラック番号 ----
+            let sense = if locked { egui::Sense::hover() } else { egui::Sense::click() };
+            let (rect, r) = ui.allocate_exact_size(LIVE_SIZE, sense);
+            let painter = ui.painter();
+            painter.rect_filled(rect, 5.0, egui::Color32::from_rgb(14, 14, 18));
+            if let Some(tex) = &live_thumb {
+                paint_thumb_fit(ui, tex, rect.shrink(2.0));
+            } else {
+                painter.text(rect.center() + egui::vec2(6.0, 0.0), egui::Align2::CENTER_CENTER, "-", egui::FontId::proportional(14.0), egui::Color32::from_gray(90));
+            }
+            let border = if is_sel_track { C_SELECT } else { egui::Color32::from_gray(60) };
+            painter.rect_stroke(rect, 5.0, egui::Stroke::new(if is_sel_track { 2.0 } else { 1.5 }, border), egui::StrokeKind::Inside);
+            painter.text(
+                rect.left_bottom() + egui::vec2(4.0, -6.0),
+                egui::Align2::LEFT_CENTER,
+                (t + 1).to_string(),
+                egui::FontId::proportional(10.0),
+                egui::Color32::WHITE,
+            );
+            if r.clicked() {
+                select_track = true;
+            }
 
-                    let track = &mut self.project.scenes[idx].deck_mut(side).tracks[t];
-                    ui.vertical(|ui| {
+            // 六点：つかんで上下に動かすとトラックの順番（＝合成の順番）が変わる
+            let grip_rect = egui::Rect::from_min_size(rect.left_top() + egui::vec2(1.0, 1.0), egui::vec2(14.0, 16.0));
+            let grip_sense = if locked { egui::Sense::hover() } else { egui::Sense::drag() };
+            let grip = ui.interact(grip_rect, ui.scope_id().with(("track_grip", side, t)), grip_sense);
+            if !locked {
+                if grip.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                if grip.drag_started() {
+                    egui::DragAndDrop::set_payload(ui.ctx(), TrackDrag { side, from: t });
+                }
+            }
+            paint_grip(ui.painter(), rect.left_top() + egui::vec2(5.0, 5.0));
+
+            // ---- 操作カード（3段） ----
+            let track = &mut self.project.scenes[idx].deck_mut(side).tracks[t];
+            ui.allocate_ui_with_layout(CARD_SIZE, egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::Frame::new()
+                    .fill(C_CARD_BG)
+                    .stroke(egui::Stroke::new(1.0, if is_sel_track { C_SELECT } else { C_CARD_LINE }))
+                    .corner_radius(6.0)
+                    .inner_margin(CARD_PAD)
+                    .show(ui, |ui| {
+                        ui.set_width(CARD_SIZE.x - CARD_PAD * 2.0 - 2.0);
+                        ui.set_height(CARD_SIZE.y - CARD_PAD * 2.0 - 2.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                        ui.spacing_mut().interact_size.y = BTN;
+                        ui.spacing_mut().button_padding = egui::vec2(3.0, 0.0);
+
+                        // 1段目：番号 / S M ■ C
                         ui.horizontal(|ui| {
-                            ui.toggle_value(&mut track.mute, "M");
-                            ui.toggle_value(&mut track.solo, "S");
-                            egui::ComboBox::from_id_salt(("blend", side, t))
-                                .width(56.0)
-                                .selected_text(blend_name(track.blend_mode))
-                                .show_ui(ui, |ui| {
-                                    for b in ALL_BLENDS {
-                                        ui.selectable_value(&mut track.blend_mode, b, blend_name(b));
+                            ui.set_height(BTN);
+                            ui.add_enabled_ui(!locked, |ui| {
+                                let num = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new((t + 1).to_string())
+                                            .size(12.0)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(110, 120, 140)),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                );
+                                if num.clicked() {
+                                    select_track = true;
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_enabled_ui(!locked, |ui| {
+                                    if hold_button(ui, "C", BTN) {
+                                        track.clear_slots();
+                                    }
+                                    if square_button(ui, "■", BTN, false, C_BTN).on_hover_text("選択解除（再生するブロックなし）").clicked() {
+                                        track.deselect_slot();
+                                    }
+                                    if square_button(ui, "M", BTN, track.mute, C_MUTE).on_hover_text("Mute").clicked() {
+                                        track.mute = !track.mute;
+                                    }
+                                    if square_button(ui, "S", BTN, track.solo, C_SOLO).on_hover_text("Solo").clicked() {
+                                        track.solo = !track.solo;
                                     }
                                 });
+                            });
                         });
-                        ui.spacing_mut().slider_width = 80.0;
-                        ui.add(egui::Slider::new(&mut track.opacity, 0.0..=1.0).show_value(false));
+
+                        // 2段目：Opacity
+                        ui.add_enabled_ui(!locked, |ui| {
+                            opacity_bar(ui, &mut track.opacity, ui.available_width(), BTN);
+                        });
+
+                        // 3段目：blend / 鍵
+                        ui.horizontal(|ui| {
+                            ui.set_height(BTN);
+                            ui.add_enabled_ui(!locked, |ui| {
+                                ui.style_mut().override_font_id = Some(egui::FontId::proportional(10.0));
+                                egui::ComboBox::from_id_salt(("blend", side, t))
+                                    .width(CARD_SIZE.x - CARD_PAD * 2.0 - BTN - 8.0)
+                                    .height(240.0)
+                                    .selected_text(blend_name(track.blend_mode))
+                                    .show_ui(ui, |ui| {
+                                        for b in ALL_BLENDS {
+                                            ui.selectable_value(&mut track.blend_mode, b, blend_name(b));
+                                        }
+                                    });
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                // 鍵だけはロック中でも押せる
+                                let r = square_button(ui, "", BTN, track.locked, C_SOLO);
+                                paint_lock_icon(ui.painter(), r.rect.center(), track.locked);
+                                let r = r.on_hover_text(if track.locked { "ロック中（押すと解除）" } else { "ロックする" });
+                                if r.clicked() {
+                                    track.locked = !track.locked;
+                                }
+                            });
+                        });
                     });
-                });
             });
 
-            ui.separator();
-
-            // ---- 右：ブロック ----
+            // ---- 右：ブロック（ロック中は押せない・落とせない） ----
             for (s, (asset, name)) in slot_info.iter().enumerate().take(n_slots) {
-                let (rect, r) = ui.allocate_exact_size(BLOCK_SIZE, egui::Sense::click());
+                let sense = if locked { egui::Sense::hover() } else { egui::Sense::click() };
+                let (rect, r) = ui.allocate_exact_size(BLOCK_SIZE, sense);
                 let is_active = active_slot == Some(s);
                 let is_sel = is_sel_track && self.ui_sel.selected_slot as usize == s;
-                let hovering_drop = r.dnd_hover_payload::<AssetId>().is_some();
+                let hovering_drop = !locked && r.dnd_hover_payload::<AssetId>().is_some();
 
-                let bg = if hovering_drop {
-                    egui::Color32::from_rgb(40, 70, 110)
-                } else if asset.is_some() {
-                    egui::Color32::from_gray(30)
-                } else {
-                    egui::Color32::from_gray(55)
-                };
-                ui.painter().rect_filled(rect, 3.0, bg);
+                let bg = if hovering_drop { egui::Color32::from_rgb(30, 55, 90) } else { C_BLOCK_BG };
+                let painter = ui.painter();
+                painter.rect_filled(rect, 5.0, bg);
                 if let Some(tex) = asset.and_then(|id| self.thumbnails.get(&id)) {
-                    egui::Image::new((tex.id(), rect.size())).paint_at(ui, rect.shrink(2.0));
+                    paint_thumb_fit(ui, tex, rect.shrink(3.0));
                 } else if asset.is_some() {
-                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(10.0), egui::Color32::LIGHT_GRAY);
+                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(11.0), egui::Color32::LIGHT_GRAY);
                 }
-                if is_active {
-                    ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 170, 0)), egui::StrokeKind::Inside);
+                let line = if is_active {
+                    egui::Stroke::new(2.0, C_ACTIVE)
+                } else if is_sel {
+                    egui::Stroke::new(1.5, C_SELECT)
+                } else {
+                    egui::Stroke::new(1.0, C_CARD_LINE)
+                };
+                painter.rect_stroke(rect, 5.0, line, egui::StrokeKind::Inside);
+                if is_active && is_sel {
+                    painter.rect_stroke(rect, 5.0, egui::Stroke::new(1.5, C_SELECT), egui::StrokeKind::Outside);
                 }
-                if is_sel {
-                    ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.5, egui::Color32::LIGHT_BLUE), egui::StrokeKind::Outside);
+
+                if locked {
+                    continue;
                 }
 
                 // 右上の開放ボタン
                 if asset.is_some() {
-                    let x_rect = egui::Rect::from_min_size(rect.right_top() + egui::vec2(-14.0, 0.0), egui::vec2(14.0, 14.0));
+                    let x_rect = egui::Rect::from_min_size(rect.right_top() + egui::vec2(-18.0, 2.0), egui::vec2(16.0, 16.0));
                     if ui.put(x_rect, egui::Button::new("×").small().frame(false)).clicked() {
                         set_asset = Some((s, None));
                     }
@@ -624,12 +991,17 @@ impl GiockieTestApp {
         if let Some((s, a)) = set_asset {
             track.set_asset(s, a);
         }
+        if select_track {
+            self.ui_sel.selected_deck = side;
+            self.ui_sel.selected_track = t as u8;
+        }
         if let Some(s) = select_slot {
             track.select_slot(s);
             self.ui_sel.selected_deck = side;
             self.ui_sel.selected_track = t as u8;
             self.ui_sel.selected_slot = s as u8;
         }
+        row.response.rect
     }
 
     // ============================================================
@@ -702,6 +1074,46 @@ impl GiockieTestApp {
             }
         }
     }
+
+    // 映像の毎フレーム処理：再生するトラックを合わせる → 最新フレームを回収 → 表示
+    //
+    // Step 0 の仮表示：各 Deck の「一番上に見えているトラック」1枚だけを A/B 出力に出し、
+    // Main はクロスフェーダーが寄っている側を出す（合成はしない）
+    // TODO(映像 Step 1〜): ここを VjRenderer::render_frame(...) に置き換える
+    fn update_video(&mut self, ctx: &egui::Context) {
+        let idx = self.active_index();
+        let scene = &self.project.scenes[idx];
+        self.play.sync_scene(scene, &self.project.assets, &self.workspace_dir);
+        let mut frames = self.play.collect_frames();
+
+        for side in [DeckSide::A, DeckSide::B] {
+            // トラック1が一番上なので、番号の小さい順に「再生中の素材があるトラック」を探す
+            let top = (0..scene.visible_tracks as usize).find(|&t| {
+                let track = &scene.deck(side).tracks[t];
+                scene.is_track_visible(side, t)
+                    && track.active_slot().and_then(|s| track.slots[s].asset_id).is_some()
+            });
+            let Some(t) = top else {
+                self.preview.remove(&side);
+                continue;
+            };
+            let Some(frame) = frames.remove(&(side, t)) else { continue }; // 新しいフレームが無ければ前の絵のまま
+            let img = egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+            match self.preview.get_mut(&side) {
+                Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+                None => {
+                    let tex = ctx.load_texture(format!("preview_{side:?}"), img, egui::TextureOptions::LINEAR);
+                    self.preview.insert(side, tex);
+                }
+            }
+        }
+
+        let a = self.preview.get(&DeckSide::A).map(|t| t.id());
+        let b = self.preview.get(&DeckSide::B).map(|t| t.id());
+        self.outputs.a_out = a;
+        self.outputs.b_out = b;
+        self.outputs.main = if scene.crossfader < 128 { a.or(b) } else { b.or(a) };
+    }
 }
 
 impl eframe::App for GiockieTestApp {
@@ -713,8 +1125,7 @@ impl eframe::App for GiockieTestApp {
         self.beat = self.clock.update(self.project.bpm, dt);
         self.poll_standby();
         self.handle_file_drop(&ctx);
-        // TODO(映像): self.play.sync_scene(...) / collect_frames() / VjRenderer::render_frame(...)
-        let _ = self.active_scene();
+        self.update_video(&ctx);
         ctx.request_repaint(); // BPM ランプと S 点滅のため常に再描画
 
         // ---- レイアウト（Panel は外側から順に出す） ----

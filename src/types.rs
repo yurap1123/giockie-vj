@@ -2,17 +2,12 @@
 //
 // 命名ルール
 //   〜Data / Project  … 保存する（project.json に書き出す）
-//   〜Runtime / 〜State … 保存しない（起動中だけ存在する）
+//   それ以外（StandbySlot / UiSelection など）… 保存しない（起動中だけ存在する）
 
 // 設計段階なので「まだ使っていない」警告は出さない
 #![allow(dead_code)]
 
-use crate::player::VideoPlayer;
-use eframe::egui;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::time::Instant;
 
 pub const TRACKS_PER_DECK: usize = 8;
 pub const SLOTS_PER_TRACK: usize = 8;
@@ -206,12 +201,15 @@ pub struct DeckData {
 pub struct TrackData {
     pub mute: bool,
     pub solo: bool,
+    // 鍵。true の間はこのトラックの UI が効かない（鍵ボタンだけ押せる）
+    #[serde(default)]
+    pub locked: bool,
     pub opacity: f32, // 0.0〜1.0
     pub blend_mode: BlendMode,
-    // 選択中のブロック（0.0〜1.0）
+    // 選択中のブロック（0.0〜1.0）。None = ■ で選択解除中（再生するブロックなし）
     // 「素材が置かれているブロック」だけを数えて、その数で割って選ぶ
     // LFO の TrackBlock はこの値を揺らす。直接読まずに active_slot() を使う
-    pub block_pos: f32,
+    pub block_pos: Option<f32>,
     pub slots: [SlotData; SLOTS_PER_TRACK],
     pub effects: Vec<TrackEffect>, // トラック個別エフェクト（第2段階、第1段階は空）
 }
@@ -457,6 +455,52 @@ impl SceneData {
     }
 }
 
+// トラックを from から to へ動かした時、元 i 番だったトラックが何番になるか
+pub fn moved_index(i: usize, from: usize, to: usize) -> usize {
+    if i == from {
+        to
+    } else if from < to && (from + 1..=to).contains(&i) {
+        i - 1
+    } else if to < from && (to..from).contains(&i) {
+        i + 1
+    } else {
+        i
+    }
+}
+
+impl DeckData {
+    // トラックの並べ替え（六点をつかんで上下）。合成順もこの順になる
+    pub fn move_track(&mut self, from: usize, to: usize) {
+        if from < to {
+            self.tracks[from..=to].rotate_left(1);
+        } else if to < from {
+            self.tracks[to..=from].rotate_right(1);
+        }
+    }
+}
+
+impl Project {
+    // Active シーンのトラックを並べ替えて、LFO の行き先（トラック番号）も一緒に付け替える
+    pub fn move_track(&mut self, scene_idx: usize, side: DeckSide, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        self.scenes[scene_idx].deck_mut(side).move_track(from, to);
+        for lfo in &mut self.lfos {
+            match &mut lfo.target {
+                Some(ModTarget::TrackOpacity { deck, track })
+                | Some(ModTarget::TrackBlock { deck, track })
+                | Some(ModTarget::TrackEffect { deck, track, .. })
+                    if *deck == side =>
+                {
+                    *track = moved_index(*track as usize, from, to) as u8;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 impl Default for DeckData {
     fn default() -> Self {
         Self {
@@ -470,9 +514,10 @@ impl Default for TrackData {
         Self {
             mute: false,
             solo: false,
+            locked: false,
             opacity: 1.0, // 不透明度 100%
             blend_mode: BlendMode::Normal,
-            block_pos: 0.0,
+            block_pos: None, // 最初は選択なし（ブロックをクリックすると再生）
             slots: std::array::from_fn(|_| SlotData::default()),
             effects: Vec::new(),
         }
@@ -487,14 +532,15 @@ impl TrackData {
             .collect()
     }
 
-    // 今再生するブロックの番号（素材が1つもなければ None）
+    // 今再生するブロックの番号（素材が1つもない・選択解除中なら None）
     pub fn active_slot(&self) -> Option<usize> {
+        let pos = self.block_pos?;
         let filled = self.filled_slots();
         if filled.is_empty() {
             return None;
         }
         let n = filled.len();
-        let k = ((self.block_pos.clamp(0.0, 1.0) * n as f32) as usize).min(n - 1);
+        let k = ((pos.clamp(0.0, 1.0) * n as f32) as usize).min(n - 1);
         Some(filled[k])
     }
 
@@ -503,17 +549,32 @@ impl TrackData {
         let filled = self.filled_slots();
         if let Some(k) = filled.iter().position(|&i| i == slot) {
             // そのブロックの区間の真ん中に合わせる
-            self.block_pos = (k as f32 + 0.5) / filled.len() as f32;
+            self.block_pos = Some((k as f32 + 0.5) / filled.len() as f32);
         }
     }
 
+    // ■：再生するブロックの選択を解除する（ブロックをクリックすればまた選ばれる）
+    pub fn deselect_slot(&mut self) {
+        self.block_pos = None;
+    }
+
     // 素材を置く／外す。素材数が変わっても再生中のブロックが変わらないようにジャンプする
+    // 選択なしなら、置いても外しても選択なしのまま
+    // 再生中のブロックを外したら選択なしになる
     pub fn set_asset(&mut self, slot: usize, asset: Option<AssetId>) {
         let current = self.active_slot();
         self.slots[slot].asset_id = asset;
-        if let Some(c) = current {
-            self.select_slot(c);
+        match current {
+            Some(c) if self.slots[c].asset_id.is_some() => self.select_slot(c),
+            Some(_) => self.deselect_slot(),
+            None => {}
         }
+    }
+
+    // C：このトラックのブロックを全部空にする（選択も解除）
+    pub fn clear_slots(&mut self) {
+        self.slots = std::array::from_fn(|_| SlotData::default());
+        self.block_pos = None;
     }
 }
 
@@ -546,18 +607,9 @@ impl Default for SlotData {
 // 保存しない側（起動中だけ）
 // ============================================================
 
-pub struct Runtime {
-    pub workspace_dir: PathBuf, // ZIPを展開した場所（/hap/ の親フォルダ）
-    pub standby: Option<StandbySlot>,
-    pub active_mem: SceneMemory,          // Active シーンのプレイヤー群
-    pub standby_mem: Option<SceneMemory>, // Standby シーンのプレイヤー群
-    pub bpm_clock: BpmClock,
-    pub ui: UiSelection,
-    pub main_out: Option<egui::TextureHandle>, // メインアウトの1フレーム
-    pub a_out: Option<egui::TextureHandle>,    // A アウトの1フレーム
-    pub b_out: Option<egui::TextureHandle>,    // B アウトの1フレーム
-    pub thumbnails: HashMap<AssetId, egui::TextureHandle>, // 素材サムネイルの置き場
-}
+// 起動中だけの状態は app.rs の GiockieTestApp が直接持つ
+//   動画プレイヤー群 → player.rs の PlayManager（play / standby_play）
+//   BPM の拍・tap   → clock.rs の BeatClock / ClockEngine
 
 // Standby は最大1つ（Active は Project.active_scene が持つ）
 pub struct StandbySlot {
@@ -568,23 +620,6 @@ pub struct StandbySlot {
 pub enum LoadPhase {
     Loading, // S 点滅
     Ready,   // S 点灯
-}
-
-// ロード済みシーン1つ分（最大2つしか存在しない）
-pub struct SceneMemory {
-    pub deck_a: [TrackRuntime; TRACKS_PER_DECK],
-    pub deck_b: [TrackRuntime; TRACKS_PER_DECK],
-}
-
-pub struct TrackRuntime {
-    pub player: VideoPlayer,
-    pub current_frame: Option<egui::TextureHandle>, // 今出している1フレーム
-}
-
-pub struct BpmClock {
-    pub tap_times: Vec<Instant>, // tap 計測用
-    pub beat: u8,                // 現在の拍 0〜3（表示は [1]〜[4]）
-    pub phase: f32,              // 拍の進み具合 0.0〜1.0
 }
 
 // UIの「今どこを選択中か」

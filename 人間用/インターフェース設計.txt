@@ -4,7 +4,7 @@
 //     説明　　型（types.rs の名前）　保存○/×
 //
 // 保存○ … Project 以下（project.json に書き出す）
-// 保存× … Runtime 以下（起動中だけ）
+// 保存× … 起動中だけ（app.rs の GiockieTestApp が持つ。types.rs の StandbySlot / UiSelection など）
 
 ====================================================================
 1. グローバル（アプリ全体で共有）
@@ -17,17 +17,27 @@
 スタンバイなシーン
     最大1つ。読み込み中（S点滅）/ 準備完了（S点灯）を持つ。
     Active でも Standby でもないシーンが Unloaded（未読込）。
-    Runtime.standby: Option<StandbySlot { scene: SceneId, phase: LoadPhase(Loading / Ready) }>　保存×
-ロード済みシーンのメモリ
-    Active 用と Standby 用の最大2つ。Standby を None にすると Drop で解放。
-    Runtime.active_mem: SceneMemory / Runtime.standby_mem: Option<SceneMemory>　保存×
+    GiockieTestApp.standby: Option<StandbySlot { scene: SceneId, phase: LoadPhase(Loading / Ready) }>　保存×
+ロード済みシーンのメモリ（動画プレイヤー群）
+    Active 用と Standby 用の最大2つ。Standby を None にすると Drop で解放。　保存×
+    GiockieTestApp.play: PlayManager　　　　　　　 Active シーンのプレイヤー群
+    GiockieTestApp.standby_play: Option<PlayManager> Standby で先読み済みのプレイヤー群（S 点灯中だけ Some）
+    S 点灯のシーンに切り替えると standby_play が play に入れ替わる（古い方は Drop で止まる）
+    PlayManager（src/player.rs）
+        players: HashMap<(DeckSide, トラック番号), (AssetId, VideoPlayer)>
+        sync_scene(scene, assets, workspace)　毎フレーム呼ぶ。トラックごとに active_slot() の素材と比べ、
+        　　　　　　　　　　　　　　　　　　　 違えば再生し直す／流すものが無ければ止める
+        　　　　　　　　　　　　　　　　　　　 （表示トラック数の外・Mute/Solo で消えている・選択なし → 止める）
+        collect_frames() -> HashMap<(DeckSide, トラック番号), VideoFrame>　届いている最新フレーム
+        move_track(side, from, to)　トラック並べ替えに合わせてプレイヤーを付け替える
 マスターOpacity
     マスターアウトの Opacity 0.0〜1.0。　Project.master_opacity: f32　保存○
 BPM
     BPM の数値。　Project.bpm: f32　保存○
 BPMシークエンサーの状態
     tap 計測用時刻、現在の拍 0〜3（表示は [1]〜[4]）、拍の進み具合 0.0〜1.0。
-    Runtime.bpm_clock: BpmClock { tap_times: Vec<Instant>, beat: u8, phase: f32 }　保存×
+    GiockieTestApp.beat: BeatClock { bpm, beat: u8, phase: f32, total_beats: f64, beat_changed: bool }　保存×
+    tap 計測は GiockieTestApp.clock: ClockEngine が持つ（src/clock.rs）
 mod（LFO）の設定値
     UIの許す限り追加可能。　Project.lfos: Vec<LfoData>　保存○
     LfoData {
@@ -52,7 +62,7 @@ mod（LFO）の設定値
         ※トラック系は Active シーンのトラックを指す。追加予定のものはここに足す
 作業フォルダのパス
     ZIPを展開した AppData\Local\...\workspace の場所（/hap/ の親フォルダ）。
-    Runtime.workspace_dir: PathBuf　保存×
+    GiockieTestApp.workspace_dir: PathBuf　保存×
 素材パレット
     Project.assets: Vec<AssetData>　保存○
     AssetData {
@@ -62,6 +72,11 @@ mod（LFO）の設定値
         　　　　　　　　　Pic  ：1フレームの動画に変換して /hap/ に入れたもののパス
         　　　　　　　　　Spout：送信元の名前（第2段階）
     }
+    取り込み：project::import_to_hap(元ファイル, workspace) -> Result<AssetData, String>
+        今は /hap/ にそのままコピーするだけ（同名があれば 名前_1, 名前_2 …）。id は呼んだ側で振り直す
+        動画（mov mp4 m4v avi mkv webm wmv）→ Hap、画像（png jpg jpeg bmp gif webp）→ Pic
+        TODO：HAP 変換、Pic を1フレームの動画に変換
+    素材サムネ：GiockieTestApp.thumbnails: HashMap<AssetId, egui::TextureHandle>　保存×
 マスターエフェクト
     スロット順に並ぶ。常にワンノブ。　Project.master_effects: Vec<MasterEffect>　保存○
     MasterEffect { kind: MasterEffectKind, knob: u8（0〜255） }
@@ -70,7 +85,7 @@ mod（LFO）の設定値
     エフェクトの追加は types.rs の MasterEffectKind と MASTER_EFFECT_DEFS に1行ずつ足し、
     shaders/ に WGSL を置くだけ
 UIの「今どこを選択中か」
-    Runtime.ui: UiSelection　保存×
+    GiockieTestApp.ui_sel: UiSelection　保存×
     UiSelection {
         selected_deck: DeckSide　　 A / B
         selected_track: u8　　　　　Efect / そざい setting で編集中のトラック
@@ -79,8 +94,11 @@ UIの「今どこを選択中か」
         screen: ScreenMode　　　　　Normal / Node（Go Node）
     }
 メインアウト / A・Bアウト
-    それぞれの今の1フレーム。
-    Runtime.main_out / a_out / b_out: Option<egui::TextureHandle>　保存×
+    それぞれの今の1フレーム。　保存×
+    GiockieTestApp.outputs: RenderOutputs { main, a_out, b_out: Option<egui::TextureId> }
+    今（Step 0）は仮表示：各 Deck の一番上に見えているトラックの1枚を A/B に、
+    クロスフェーダーが寄っている側を Main に出すだけ（GiockieTestApp.preview）。
+    Step 1 以降で VjRenderer::render_frame(...) の合成結果に置き換える。
 
 
 ====================================================================
@@ -93,7 +111,7 @@ UIの「今どこを選択中か」
     タブに表示する名前。　name: String　保存○
 表示トラック数（track - 8 +）
     1〜8、Deck A/B 共通。　visible_tracks: u8　保存○
-表示ブロック数（track - 4 +）
+表示ブロック数（block - 4 +）
     1〜8、全トラック共通。初期値 4。　visible_slots: u8　保存○
 A/B クロスフェーダー
     0 = A全開、255 = B全開。シーン切り替え時に値が飛ぶのは許容。　crossfader: u8　保存○
@@ -108,10 +126,21 @@ Deck A / Deck B
 選択中のブロック
     0.0〜1.0。素材が置かれているブロックだけを数え、その数で割った区間で選ぶ。
     素材が置かれた／外されたときは、再生中のブロックが変わらないように値をジャンプ。
-    LFO の TrackBlock はこの値を揺らす。　block_pos: f32　保存○
-    読むときは active_slot() -> Option<usize>（素材が1つもなければ None）
+    None = 選択なし（何も再生しない。初期値）。
+    LFO の TrackBlock はこの値を揺らす。　block_pos: Option<f32>　保存○
+    読むときは active_slot() -> Option<usize>（選択なし・素材が1つもなければ None）
     クリックで選ぶときは select_slot(slot)
+    ■ で選択を解除するときは deselect_slot()
     素材を置く／外す（ブロック右上の開放ボタン）ときは set_asset(slot, Option<AssetId>)
+      再生中のブロックを外したら選択なしになる
+    C（長押し 0.5秒）でブロックを全部空にするときは clear_slots()（選択もなしになる）
+トラックの並べ替え（六点ドラッグ）
+    トラック1が一番上＝合成の一番上。並べ替えると合成順も変わる。同じ Deck の中だけ。
+    順番は tracks 配列の並びそのものなので、そのまま保存○
+    Project.move_track(scene_idx, side, from, to)（LFO の行き先のトラック番号も一緒に付け替える）
+    再生中のプレイヤーは PlayManager.move_track(side, from, to) で付け替え（頭から再生し直さない）
+ロック（鍵）
+    true の間はこのトラックの UI が効かない（鍵ボタンだけ押せる）。　locked: bool　保存○
 Opacity（不透明度）
     0.0〜1.0。　opacity: f32　保存○
 ブレンドモード
@@ -125,10 +154,9 @@ Solo（S）
     複数ノブ。第1段階は空。　effects: Vec<TrackEffect>　保存○
     TrackEffect { kind: TrackEffectKind, knobs: Vec<u8>（0〜255） }
     エフェクトの追加は TrackEffectKind と TRACK_EFFECT_DEFS に1行ずつ足す
-今出している1フレーム ＆ 動画プレイヤー
-    トラックのサムネイル表示用。ロード済みシーン（最大2つ）だけが持つ。
-    SceneMemory.deck_a / deck_b: [TrackRuntime; 8]
-    TrackRuntime { player: VideoPlayer, current_frame: Option<egui::TextureHandle> }　保存×
+動画プレイヤー
+    ロード済みシーン（最大2つ）だけが持つ。PlayManager.players の (DeckSide, トラック番号) ごとに1つ。　保存×
+    （「1. グローバル」の「ロード済みシーンのメモリ」を参照）
 
 
 ====================================================================

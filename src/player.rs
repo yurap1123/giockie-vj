@@ -19,7 +19,6 @@ pub struct VideoPlayer {
 impl VideoPlayer {
     pub fn new() -> Self {
         // ※アプリ起動時に1回だけ ffmpeg.exe を準備する
-        let _ = ffmpeg_sidecar::download::auto_download();
         Self {
             rx: None,
             stop_flag: None,
@@ -158,7 +157,7 @@ pub fn extract_thumbnail(path: &Path) -> Option<VideoFrame> {
 // 複数トラック再生（担当：映像・GPU チーム。今は空の関数だけ）
 // ============================================================
 
-use crate::types::{AssetData, AssetKind, DeckSide, SceneData, SceneId};
+use crate::types::{AssetData, AssetId, AssetKind, DeckSide, SceneData, SceneId, TRACKS_PER_DECK};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -175,24 +174,79 @@ pub fn asset_media_path(asset: &AssetData, workspace: &Path) -> Option<PathBuf> 
 // Active シーンの全トラックのプレイヤーを持つ
 #[derive(Default)]
 pub struct PlayManager {
-    players: HashMap<(DeckSide, usize), VideoPlayer>,
+    // キー (DeckSide, トラック番号) → (今流している素材, プレイヤー)
+    // 素材も一緒に覚えておき、ブロックが切り替わったら再生し直す
+    players: HashMap<(DeckSide, usize), (AssetId, VideoPlayer)>,
 }
 
 impl PlayManager {
     pub fn new() -> Self {
+        let _ = ffmpeg_sidecar::download::auto_download();
         Self::default()
     }
 
     // Active シーンを見て、再生すべきトラックだけ play / 不要なものは stop する
+    //
+    // 毎フレーム呼んでよい（変化が無ければ何もしない）
+    // ⚠「キーが無いときだけ play()」にはしない。ブロック切り替えで動画が変わらないバグになる。
+    //   毎回 track.active_slot() の asset_id と比べて、違えば再生し直す。
+    //
+    // TODO(設定): Mute の動作「描画しないだけ」を選べるようにする（今は「再生を止める」固定）
     pub fn sync_scene(&mut self, scene: &SceneData, assets: &[AssetData], workspace: &Path) {
-        let _ = (scene, assets, workspace);
-        // TODO
+        for side in [DeckSide::A, DeckSide::B] {
+            let deck = scene.deck(side);
+            for t in 0..TRACKS_PER_DECK {
+                let key = (side, t);
+                let track = &deck.tracks[t];
+
+                // 今このトラックで流すべき素材（表示外・Mute/Solo で消えている・空 → None）
+                let want: Option<(AssetId, PathBuf)> = (t < scene.visible_tracks as usize
+                    && scene.is_track_visible(side, t))
+                .then(|| track.active_slot())
+                .flatten()
+                .and_then(|slot| track.slots[slot].asset_id)
+                .and_then(|id| {
+                    let asset = assets.iter().find(|a| a.id == id)?;
+                    Some((id, asset_media_path(asset, workspace)?))
+                });
+
+                match want {
+                    // 同じ素材を流し中 → そのまま
+                    Some((id, _)) if self.players.get(&key).is_some_and(|(cur, _)| *cur == id) => {}
+                    // 違う素材 or まだ流していない → 再生し直す
+                    Some((id, path)) => {
+                        let entry = self
+                            .players
+                            .entry(key)
+                            .or_insert_with(|| (id, VideoPlayer::new()));
+                        entry.0 = id;
+                        entry.1.play(&path);
+                    }
+                    // 流すものが無い → remove して Drop で止める
+                    None => {
+                        self.players.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    // トラックを並べ替えた時、プレイヤーも一緒に付け替える（動画を頭から再生し直さないため）
+    pub fn move_track(&mut self, side: DeckSide, from: usize, to: usize) {
+        let old = std::mem::take(&mut self.players);
+        self.players = old
+            .into_iter()
+            .map(|((s, t), v)| {
+                let t = if s == side { crate::types::moved_index(t, from, to) } else { t };
+                ((s, t), v)
+            })
+            .collect();
     }
 
     // 届いている最新フレームを回収して描画へ渡す
     pub fn collect_frames(&self) -> HashMap<(DeckSide, usize), VideoFrame> {
         let mut out = HashMap::new();
-        for (key, player) in &self.players {
+        for (key, (_, player)) in &self.players {
             if let Some(frame) = player.try_recv_latest_frame() {
                 out.insert(*key, frame);
             }
@@ -203,8 +257,14 @@ impl PlayManager {
 
 // Standby の裏読み込みの結果通知（S 点滅 → 点灯 に使う）
 pub enum StandbyResult {
-    Ready { scene: SceneId, manager: PlayManager },
-    Failed { scene: SceneId, error: String },
+    Ready {
+        scene: SceneId,
+        manager: PlayManager,
+    },
+    Failed {
+        scene: SceneId,
+        error: String,
+    },
 }
 
 // S 点滅中の裏読み込み。終わったら Receiver に1回だけ結果が届く
