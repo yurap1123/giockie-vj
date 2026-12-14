@@ -14,7 +14,7 @@ use crate::types::*;
 use eframe::egui;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 
 // サイズの目安（見た目調整はここをいじる）
 const TOP_HEIGHT: f32 = 230.0;
@@ -64,13 +64,44 @@ pub struct GiockieTestApp {
     pub preview: HashMap<DeckSide, egui::TextureHandle>, // Step 0 の仮表示（Step 1 で VjRenderer に置き換え）
     pub outputs: RenderOutputs,
     pub status_text: String,
+    // D&D の取り込み（別スレッド）の結果受け取り口と、処理中の件数
+    pub import_tx: Sender<crate::project::ImportResult>,
+    pub import_rx: Receiver<crate::project::ImportResult>,
+    pub importing: Vec<PendingImport>, // 取り込み中（素材パレットに「Converting」の四角を出す）
+    pub next_import_job: u64,
+    pub unconverted: std::collections::HashSet<AssetId>, // HAP に変換できなかった素材（⚠ を付ける）
+    pub notices: Vec<Notice>, // 画面に出すお知らせ（取り込み失敗・警告など）
+}
+
+// 取り込み中の1件（素材パレットの仮の四角）
+pub struct PendingImport {
+    pub job: u64,
+    pub name: String,
+    pub kind: AssetKind,
+}
+
+// 画面右下に出すお知らせ
+pub struct Notice {
+    pub title: String,
+    pub body: String,
+    pub is_error: bool, // true = 取り込めなかった（赤）、false = 取り込めたが注意（黄）
 }
 
 impl Default for GiockieTestApp {
     fn default() -> Self {
         // ※アプリ起動時に1回だけ ffmpeg.exe を準備する
-        let _ = ffmpeg_sidecar::download::auto_download();
+        let ffmpeg_status = match crate::player::ensure_ffmpeg() {
+            Ok(()) => "Ready".to_owned(),
+            Err(e) => format!("ffmpeg を用意できませんでした（動画が再生できません）: {e}"),
+        };
+        let (import_tx, import_rx) = std::sync::mpsc::channel();
         Self {
+            import_tx,
+            import_rx,
+            importing: Vec::new(),
+            next_import_job: 0,
+            unconverted: std::collections::HashSet::new(),
+            notices: Vec::new(),
             project: Project::default(),
             workspace_dir: crate::project::get_workspace_dir(),
             ui_sel: UiSelection {
@@ -89,7 +120,7 @@ impl Default for GiockieTestApp {
             standby_play: None,
             preview: HashMap::new(),
             outputs: RenderOutputs::default(),
-            status_text: "Ready".to_owned(),
+            status_text: ffmpeg_status,
         }
     }
 }
@@ -263,6 +294,25 @@ fn paint_thumb_fit(ui: &egui::Ui, tex: &egui::TextureHandle, area: egui::Rect) {
     egui::Image::new((tex.id(), rect.size()))
         .corner_radius(3.0)
         .paint_at(ui, rect);
+}
+
+// ブロックの左下に素材名を1行で描く（はみ出す分は「…」。サムネの上でも読めるよう黒い帯を敷く）
+fn paint_block_name(ui: &egui::Ui, block: egui::Rect, name: &str) {
+    let font = egui::FontId::proportional(9.0);
+    let max_w = block.width() - 6.0;
+    let mut job = egui::text::LayoutJob::single_section(
+        name.to_owned(),
+        egui::TextFormat::simple(font, egui::Color32::from_gray(220)),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let band = egui::Rect::from_min_max(
+        egui::pos2(block.left() + 1.0, block.bottom() - galley.size().y - 3.0),
+        egui::pos2(block.right() - 1.0, block.bottom() - 1.0),
+    );
+    let painter = ui.painter_at(block);
+    painter.rect_filled(band, egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, egui::Color32::from_black_alpha(160));
+    painter.galley(egui::pos2(block.left() + 3.0, band.top() + 1.0), galley, egui::Color32::WHITE);
 }
 
 // トラック並べ替え（六点ドラッグ）の荷物
@@ -951,8 +1001,10 @@ impl GiockieTestApp {
                 painter.rect_filled(rect, 5.0, bg);
                 if let Some(tex) = asset.and_then(|id| self.thumbnails.get(&id)) {
                     paint_thumb_fit(ui, tex, rect.shrink(3.0));
-                } else if asset.is_some() {
-                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(11.0), egui::Color32::LIGHT_GRAY);
+                }
+                if asset.is_some() {
+                    // 素材名：左下に1行。長い名前は枠の幅で「…」に切る
+                    paint_block_name(ui, rect, name);
                 }
                 let line = if is_active {
                     egui::Stroke::new(2.0, C_ACTIVE)
@@ -1034,7 +1086,8 @@ impl GiockieTestApp {
         egui::ScrollArea::vertical().id_salt("palette").show(ui, |ui| {
             let tab = self.ui_sel.palette_tab;
             let items: Vec<AssetId> = self.project.assets.iter().filter(|a| a.kind == tab).map(|a| a.id).collect();
-            if items.is_empty() {
+            let pending: Vec<&PendingImport> = self.importing.iter().filter(|p| p.kind == tab).collect();
+            if items.is_empty() && pending.is_empty() {
                 ui.add_space(20.0);
                 ui.vertical_centered(|ui| ui.weak("ここに動画・画像を\nドラッグ＆ドロップ"));
             }
@@ -1046,8 +1099,30 @@ impl GiockieTestApp {
                         ui.vertical(|ui| {
                             ui.set_width(96.0);
                             monitor(ui, egui::vec2(96.0, 54.0), thumb, "");
+                            if self.unconverted.contains(&id) {
+                                // HAP に変換できなかった素材：左上に ⚠
+                                let r = ui.min_rect();
+                                let badge = egui::Rect::from_min_size(r.left_top() + egui::vec2(3.0, 3.0), egui::vec2(16.0, 16.0));
+                                ui.painter().rect_filled(badge, 3.0, egui::Color32::from_rgb(235, 180, 60));
+                                ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(12.0), egui::Color32::BLACK);
+                                ui.interact(badge, ui.scope_id().with(("unconv", id.0)), egui::Sense::hover())
+                                    .on_hover_text("HAP に変換できなかったので元の動画のまま入っています（再生が重いことがあります）");
+                            }
                             ui.add(egui::Label::new(egui::RichText::new(name).small()).truncate());
                         });
+                    });
+                }
+                // 取り込み中（HAP 変換中）の仮の四角
+                let t = ui.input(|i| i.time);
+                for p in pending {
+                    ui.vertical(|ui| {
+                        ui.set_width(96.0);
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(96.0, 54.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 4.0, egui::Color32::from_gray(20));
+                        ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_gray(70)), egui::StrokeKind::Inside);
+                        let dots = ".".repeat((t * 2.0) as usize % 4);
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format!("Converting{dots}"), egui::FontId::proportional(11.0), egui::Color32::from_gray(170));
+                        ui.add(egui::Label::new(egui::RichText::new(&p.name).small().weak()).truncate());
                     });
                 }
             });
@@ -1056,22 +1131,86 @@ impl GiockieTestApp {
 
     // OS からファイルが D&D された時（とりあえずどこに落としても素材パレットへ）
     fn handle_file_drop(&mut self, ctx: &egui::Context) {
+        let file_name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+
+        // 落とされたファイルは別スレッドで取り込み開始（HAP 変換中も UI は止まらない）
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         for path in dropped {
-            match crate::project::import_to_hap(&path, &self.workspace_dir) {
-                Ok(mut asset) => {
+            let name = file_name(&path);
+            let Some(kind) = crate::project::asset_kind_of(&path) else {
+                self.notices.push(Notice {
+                    title: format!("取り込めませんでした: {name}"),
+                    body: "対応していないファイルです（動画: mov mp4 m4v avi mkv webm wmv ／ 画像: png jpg jpeg bmp gif webp）".to_owned(),
+                    is_error: true,
+                });
+                continue;
+            };
+            let job = self.next_import_job;
+            self.next_import_job += 1;
+            crate::project::start_import(job, path, self.workspace_dir.clone(), self.import_tx.clone());
+            self.importing.push(PendingImport { job, name, kind });
+            self.ui_sel.palette_tab = kind; // Converting の四角が見えるようにそのタブを開く
+        }
+
+        // 終わったものを受け取って素材パレットに入れる（id はここで振る）
+        while let Ok(done) = self.import_rx.try_recv() {
+            self.importing.retain(|p| p.job != done.job);
+            let name = file_name(&done.src);
+            match done.result {
+                Ok((mut asset, thumb, warning)) => {
                     asset.id = AssetId(self.project.assets.iter().map(|a| a.id.0).max().unwrap_or(0) + 1);
-                    if let Some(media) = crate::player::asset_media_path(&asset, &self.workspace_dir)
-                        && let Some(frame) = crate::player::extract_thumbnail(&media)
-                    {
+                    if let Some(frame) = thumb {
                         let img = egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
                         let tex = ctx.load_texture(format!("asset_{}", asset.id.0), img, egui::TextureOptions::LINEAR);
                         self.thumbnails.insert(asset.id, tex);
                     }
+                    if let Some(w) = warning {
+                        self.unconverted.insert(asset.id);
+                        self.notices.push(Notice { title: format!("HAP 変換に失敗: {name}"), body: w, is_error: false });
+                    }
                     self.project.assets.push(asset);
+                    self.status_text = format!("取り込み完了: {name}");
                 }
-                Err(e) => self.status_text = format!("取り込み失敗: {e}"),
+                Err(e) => self.notices.push(Notice { title: format!("取り込めませんでした: {name}"), body: e, is_error: true }),
             }
+        }
+        if !self.importing.is_empty() {
+            self.status_text = format!("取り込み中…（残り {} 件）", self.importing.len());
+        }
+    }
+
+    // 画面右下のお知らせ（取り込み失敗・HAP 変換失敗）。[OK] で閉じる
+    fn show_notices(&mut self, ctx: &egui::Context) {
+        let mut close = None;
+        for (i, n) in self.notices.iter().enumerate() {
+            let (icon, color) = if n.is_error {
+                ("✖", egui::Color32::from_rgb(230, 90, 90))
+            } else {
+                ("⚠", egui::Color32::from_rgb(235, 180, 60))
+            };
+            egui::Area::new(egui::Id::unique(("notice", i)))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -30.0 - i as f32 * 96.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .stroke(egui::Stroke::new(1.5, color))
+                        .show(ui, |ui| {
+                            ui.set_width(320.0);
+                            ui.horizontal(|ui| {
+                                ui.colored_label(color, egui::RichText::new(icon).strong());
+                                ui.add(egui::Label::new(egui::RichText::new(&n.title).strong()).truncate());
+                            });
+                            ui.add(egui::Label::new(egui::RichText::new(&n.body).small()).wrap());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                if ui.button("OK").clicked() {
+                                    close = Some(i);
+                                }
+                            });
+                        });
+                });
+        }
+        if let Some(i) = close {
+            self.notices.remove(i);
         }
     }
 
@@ -1125,6 +1264,7 @@ impl eframe::App for GiockieTestApp {
         self.beat = self.clock.update(self.project.bpm, dt);
         self.poll_standby();
         self.handle_file_drop(&ctx);
+        self.show_notices(&ctx);
         self.update_video(&ctx);
         ctx.request_repaint(); // BPM ランプと S 点滅のため常に再描画
 

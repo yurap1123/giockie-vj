@@ -58,29 +58,64 @@ fn convert_to_hap(src_path: &Path, dest_path: &Path) -> Result<(), String> {
     }
 }
 
+// 拡張子から素材の種類を判定する（動画でも画像でもなければ None）
+pub fn asset_kind_of(path: &Path) -> Option<AssetKind> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if VIDEO_EXTS.contains(&ext.as_str()) {
+        Some(AssetKind::Hap)
+    } else if IMAGE_EXTS.contains(&ext.as_str()) {
+        Some(AssetKind::Pic)
+    } else {
+        None
+    }
+}
+
+// /hap/ の中で重ならないファイル名を決める（あれば 名前_1.拡張子, 名前_2.拡張子 …）
+fn unique_name(hap_dir: &Path, stem: &str, ext: &str) -> String {
+    let make = |n: u32| match (n, ext.is_empty()) {
+        (0, true) => stem.to_owned(),
+        (0, false) => format!("{stem}.{ext}"),
+        (n, true) => format!("{stem}_{n}"),
+        (n, false) => format!("{stem}_{n}.{ext}"),
+    };
+    let mut n = 0;
+    while hap_dir.join(make(n)).exists() {
+        n += 1;
+    }
+    make(n)
+}
+
+// 取り込み結果。warning は「取り込めたが注意がある」とき（HAP 変換に失敗して元ファイルのまま入れた等）
+pub struct Imported {
+    pub asset: AssetData,
+    pub warning: Option<String>,
+}
+
 // D&D 時に /hap/ へコピー＆必要なら HAP 変換して、素材パレットに入れる AssetData を返す
 // （id は呼んだ側で振り直してよい）
 // ⚠ HAP 変換は時間がかかるので UI スレッドから直接呼ばない（start_import を使う）
 pub fn import_to_hap(src_path: &Path, workspace: &Path) -> Result<AssetData, String> {
+    import_to_hap_detailed(src_path, workspace).map(|i| i.asset)
+}
+
+// import_to_hap と同じだが、警告（HAP 変換失敗など）も返す
+pub fn import_to_hap_detailed(src_path: &Path, workspace: &Path) -> Result<Imported, String> {
     if !src_path.is_file() {
         return Err(format!("ファイルが見つかりません: {}", src_path.display()));
     }
 
-    // 1. 拡張子から Vid(Hap) か Pic か判定
+    // 1. 拡張子から Vid(Hap) か Pic か判定（動画でも画像でもないファイルは取り込まない）
+    let kind = asset_kind_of(src_path)
+        .ok_or_else(|| format!("対応していないファイルです: {}", src_path.display()))?;
     let ext = src_path
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-
-    // 動画でも画像でもないファイルは取り込まない
-    let kind = if VIDEO_EXTS.contains(&ext.as_str()) {
-        AssetKind::Hap
-    } else if IMAGE_EXTS.contains(&ext.as_str()) {
-        AssetKind::Pic
-    } else {
-        return Err(format!("対応していないファイルです: {}", src_path.display()));
-    };
 
     // 2. コピー先フォルダ (workspace/hap) を確保
     let hap_dir = workspace.join("hap");
@@ -91,87 +126,62 @@ pub fn import_to_hap(src_path: &Path, workspace: &Path) -> Result<AssetData, Str
         .and_then(|s| s.to_str())
         .unwrap_or("asset");
 
-    // 3. 動画なら出力拡張子を .mov にする（画像は元拡張子のまま）
-    let out_ext = match kind {
-        AssetKind::Hap => "mov",
-        AssetKind::Pic => ext.as_str(),
-        _ => ext.as_str(),
-    };
-
-    // 重複回避のファイル名決定
-    let mut dest_name = if out_ext.is_empty() {
-        stem.to_owned()
-    } else {
-        format!("{stem}.{out_ext}")
-    };
-    let mut dest_path = hap_dir.join(&dest_name);
-    if dest_path.exists() {
-        let mut count = 1u32;
-        loop {
-            dest_name = if out_ext.is_empty() {
-                format!("{stem}_{count}")
-            } else {
-                format!("{stem}_{count}.{out_ext}")
-            };
-            dest_path = hap_dir.join(&dest_name);
-            if !dest_path.exists() {
-                break;
-            }
-            count += 1;
-        }
-    }
-
-    // 4. 動画なら HAP 変換を試み、画像はそのままコピー
+    // 3. 動画は HAP 変換（.mov）、画像はそのままコピー
+    let mut warning = None;
     let final_name = match kind {
         AssetKind::Hap => {
-            // 既に .mov の場合は変換を試みる（失敗時は元ファイルをそのままコピー）
-            match convert_to_hap(src_path, &dest_path) {
+            let dest_name = unique_name(&hap_dir, stem, "mov");
+            match convert_to_hap(src_path, &hap_dir.join(&dest_name)) {
                 Ok(()) => dest_name,
                 Err(e) => {
-                    eprintln!("HAP変換に失敗したため元ファイルをコピーします: {e}");
-                    // 変換先と別拡張子の場合は元拡張子でコピー先を作り直す
-                    let fallback_name = src_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&dest_name)
-                        .to_owned();
-                    let fallback_path = hap_dir.join(&fallback_name);
-                    fs::copy(src_path, &fallback_path)
-                        .map_err(|copy_err| format!("コピー失敗: {copy_err}"))?;
+                    // 失敗したら元ファイルをそのままコピーして使う（再生はできるが HAP より重い）
+                    let _ = fs::remove_file(hap_dir.join(&dest_name)); // 途中まで書かれたファイルを消す
+                    let fallback_name = unique_name(&hap_dir, stem, &ext);
+                    fs::copy(src_path, hap_dir.join(&fallback_name))
+                        .map_err(|copy_err| format!("HAP変換もコピーも失敗しました: {e} / {copy_err}"))?;
+                    warning = Some(format!(
+                        "HAP に変換できなかったので元の動画のまま取り込みました（再生が重くなることがあります）\n理由: {e}"
+                    ));
                     fallback_name
                 }
             }
         }
         _ => {
-            fs::copy(src_path, &dest_path).map_err(|e| format!("コピー失敗: {e}"))?;
+            let dest_name = unique_name(&hap_dir, stem, &ext);
+            fs::copy(src_path, hap_dir.join(&dest_name)).map_err(|e| format!("コピー失敗: {e}"))?;
             dest_name
         }
     };
 
-    // 5. AssetData として返す（source は /hap/ 内の相対パス）
-    Ok(AssetData {
-        id: AssetId(0), // 呼び出し側で採番して上書きする
-        kind,
-        source: format!("hap/{final_name}"),
+    // 4. AssetData として返す（source は /hap/ 内の相対パス）
+    Ok(Imported {
+        asset: AssetData {
+            id: AssetId(0), // 呼び出し側で採番して上書きする
+            kind,
+            source: format!("hap/{final_name}"),
+        },
+        warning,
     })
 }
 
-// 別スレッドでの取り込み結果（素材＋サムネ用の最初の1フレーム）
+// 別スレッドでの取り込み結果
 pub struct ImportResult {
+    pub job: u64, // start_import に渡した番号（「Converting」の仮の四角と結びつける）
     pub src: PathBuf,
-    pub result: Result<(AssetData, Option<crate::types::VideoFrame>), String>,
+    // 成功：(素材, サムネ用の最初の1フレーム, 警告)
+    pub result: Result<(AssetData, Option<crate::types::VideoFrame>, Option<String>), String>,
 }
 
 // D&D されたファイルを別スレッドで取り込む（HAP 変換中も UI が止まらない）
 // 終わったら tx に1回だけ結果が届く
-pub fn start_import(src: PathBuf, workspace: PathBuf, tx: std::sync::mpsc::Sender<ImportResult>) {
+pub fn start_import(job: u64, src: PathBuf, workspace: PathBuf, tx: std::sync::mpsc::Sender<ImportResult>) {
     std::thread::spawn(move || {
-        let result = import_to_hap(&src, &workspace).map(|asset| {
-            let thumb = crate::player::asset_media_path(&asset, &workspace)
+        let result = import_to_hap_detailed(&src, &workspace).map(|imp| {
+            let thumb = crate::player::asset_media_path(&imp.asset, &workspace)
                 .and_then(|media| crate::player::extract_thumbnail(&media));
-            (asset, thumb)
+            (imp.asset, thumb, imp.warning)
         });
-        let _ = tx.send(ImportResult { src, result });
+        let _ = tx.send(ImportResult { job, src, result });
     });
 }
 

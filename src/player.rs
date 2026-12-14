@@ -10,6 +10,29 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 
+// アプリ専用の ffmpeg を exe の隣に用意する（起動時に1回だけ呼ぶ）
+//   ffmpeg_sidecar の auto_download は PATH に何か ffmpeg があるとダウンロードしないが、
+//   PATH の ffmpeg は機能が足りない版（rawvideo / hap が無い等）のことがあるので、
+//   PATH は無視して exe の隣に無ければダウンロードする。
+//   FfmpegCommand::new() は exe の隣の ffmpeg があればそちらを優先して使う。
+pub fn ensure_ffmpeg() -> Result<(), String> {
+    use ffmpeg_sidecar::{download, paths};
+    let bin = paths::sidecar_path().map_err(|e| e.to_string())?;
+    if bin.exists() {
+        return Ok(());
+    }
+    let dir = paths::sidecar_dir().map_err(|e| e.to_string())?;
+    // Windows：標準のダウンロード先（gyan.dev essentials）は HAP エンコーダが入っていないので、
+    // HAP 入りの BtbN の GPL 版を使う（zip の中身の形は同じなので unpack_ffmpeg でそのまま展開できる）
+    #[cfg(target_os = "windows")]
+    let url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+    #[cfg(not(target_os = "windows"))]
+    let url = download::ffmpeg_download_url().map_err(|e| e.to_string())?;
+    let archive = download::download_ffmpeg_package(url, &dir).map_err(|e| format!("ffmpeg のダウンロード失敗: {e}"))?;
+    download::unpack_ffmpeg(&archive, &dir).map_err(|e| format!("ffmpeg の展開失敗: {e}"))?;
+    Ok(())
+}
+
 pub struct VideoPlayer {
     pub(crate) rx: Option<Receiver<VideoFrame>>,
     pub(crate) stop_flag: Option<Arc<AtomicBool>>,
@@ -181,7 +204,6 @@ pub struct PlayManager {
 
 impl PlayManager {
     pub fn new() -> Self {
-        let _ = ffmpeg_sidecar::download::auto_download();
         Self::default()
     }
 
