@@ -9,6 +9,7 @@
 
 use crate::types::{AssetData, AssetId, AssetKind, Project};
 use directories::ProjectDirs;
+use ffmpeg_sidecar::command::FfmpegCommand;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,32 @@ pub fn get_workspace_dir() -> PathBuf {
     let dir = base.join("workspace");
     let _ = fs::create_dir_all(dir.join("hap"));
     dir
+}
+
+/// 動画を FFmpeg で HAP (.mov) に変換する
+fn convert_to_hap(src_path: &Path, dest_path: &Path) -> Result<(), String> {
+    // -c:v hap       : 映像コーデックを HAP にする
+    // -format hap    : 標準の HAP 形式（Snappy圧縮で高速デコード）
+    // -an            : 音声トラックを除去（VJ用途では不要＆軽量化）
+    // -y             : 同名ファイルがあれば上書き
+    let status = FfmpegCommand::new()
+        .args(["-y"])
+        .input(src_path.to_string_lossy().as_ref())
+        .args(["-c:v", "hap", "-format", "hap", "-an"])
+        .output(dest_path.to_string_lossy().as_ref())
+        .spawn()
+        .map_err(|e| format!("FFmpeg の起動に失敗しました: {e}"))?
+        .wait()
+        .map_err(|e| format!("FFmpeg の終了待機に失敗しました: {e}"))?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "FFmpeg がエラー終了しました (code: {:?})",
+            status.code()
+        ))
+    }
 }
 
 // D&D 時に /hap/ へコピー＆必要なら HAP 変換して、素材パレットに入れる AssetData を返す
@@ -50,25 +77,32 @@ pub fn import_to_hap(src_path: &Path, workspace: &Path) -> Result<AssetData, Str
     let hap_dir = workspace.join("hap");
     fs::create_dir_all(&hap_dir).map_err(|e| format!("hapフォルダ作成失敗: {e}"))?;
 
-    // 3. ファイル名の重複を避けてコピー先パスを決定
-    let orig_name = src_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "ファイル名が取得できません".to_owned())?;
+    let stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("asset");
 
-    let mut dest_name = orig_name.to_owned();
+    // 3. 動画なら出力拡張子を .mov にする（画像は元拡張子のまま）
+    let out_ext = match kind {
+        AssetKind::Hap => "mov",
+        AssetKind::Pic => ext.as_str(),
+        _ => ext.as_str(),
+    };
+
+    // 重複回避のファイル名決定
+    let mut dest_name = if out_ext.is_empty() {
+        stem.to_owned()
+    } else {
+        format!("{stem}.{out_ext}")
+    };
     let mut dest_path = hap_dir.join(&dest_name);
     if dest_path.exists() {
-        let stem = src_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("asset");
         let mut count = 1u32;
         loop {
-            dest_name = if ext.is_empty() {
+            dest_name = if out_ext.is_empty() {
                 format!("{stem}_{count}")
             } else {
-                format!("{stem}_{count}.{ext}")
+                format!("{stem}_{count}.{out_ext}")
             };
             dest_path = hap_dir.join(&dest_name);
             if !dest_path.exists() {
@@ -78,14 +112,38 @@ pub fn import_to_hap(src_path: &Path, workspace: &Path) -> Result<AssetData, Str
         }
     }
 
-    // 4. コピー実行（まずは単純コピー。将来ここで FFmpeg HAP 変換を呼ぶ）
-    fs::copy(src_path, &dest_path).map_err(|e| format!("コピー失敗: {e}"))?;
+    // 4. 動画なら HAP 変換を試み、画像はそのままコピー
+    let final_name = match kind {
+        AssetKind::Hap => {
+            // 既に .mov の場合は変換を試みる（失敗時は元ファイルをそのままコピー）
+            match convert_to_hap(src_path, &dest_path) {
+                Ok(()) => dest_name,
+                Err(e) => {
+                    eprintln!("HAP変換に失敗したため元ファイルをコピーします: {e}");
+                    // 変換先と別拡張子の場合は元拡張子でコピー先を作り直す
+                    let fallback_name = src_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&dest_name)
+                        .to_owned();
+                    let fallback_path = hap_dir.join(&fallback_name);
+                    fs::copy(src_path, &fallback_path)
+                        .map_err(|copy_err| format!("コピー失敗: {copy_err}"))?;
+                    fallback_name
+                }
+            }
+        }
+        _ => {
+            fs::copy(src_path, &dest_path).map_err(|e| format!("コピー失敗: {e}"))?;
+            dest_name
+        }
+    };
 
     // 5. AssetData として返す（source は /hap/ 内の相対パス）
     Ok(AssetData {
         id: AssetId(0), // 呼び出し側で採番して上書きする
         kind,
-        source: format!("hap/{dest_name}"),
+        source: format!("hap/{final_name}"),
     })
 }
 
