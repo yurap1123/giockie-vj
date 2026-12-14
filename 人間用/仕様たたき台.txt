@@ -61,6 +61,9 @@ BPMシークエンサー
 プロジェクト セーブ / ロード（JSON + /hap/ → ZIP化）
 構造：project.json と hap/ フォルダを zip クレートで1つのファイル（例：live_set.giockie）にパッキング。
 ロード時は一時ディレクトリ（AppData/Temp等）にZIPを展開して読み込み、パス切れを完全防止。
+2画面目（プロジェクター）用フルスクリーンウィンドウ出力。
+MIDI コントローラー対応（midir）
+Beat Link 連携（prodjlink-rs）and Ableton Link 連携
 
 【第二段階】本格VJ化：Beat Link・Spout・MIDI・ノード・BPM同期再生
 ゴール: DJブース直結・他ソフト連携・ノード制御・動画BPMシンクが使える実践仕様。
@@ -75,8 +78,6 @@ Beat Link 連携（prodjlink-rs）and Ableton Link 連携
 Spout2 送受信（spout2-rs）
 マスター出力（＋A/B個別出力）を Spout で外部送信。
 素材パレットの [Spout] タブ から受信ソースを選び、Deck のスロットに配置可能にする。
-2画面目（プロジェクター）用フルスクリーンウィンドウ出力。
-MIDI コントローラー対応（midir）
 クロスフェーダー、各トラックの Opacity / M / S、スロット発火、シーン切り替え、tap ボタン等を MIDI Learn で割り当て可能にする。
 ノードエディター（[Go Node] ＋ egui-snarl）
 右下の [Go Node] でノード画面へ遷移。
