@@ -10,6 +10,7 @@
 use crate::player::VideoPlayer;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -67,7 +68,7 @@ pub enum AssetKind {
     Spout, // 第2段階：Spout 受信ソース
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DeckSide {
     A,
     B,
@@ -161,6 +162,15 @@ pub enum ScreenMode {
     Node, // [Go Node]（第2段階）
 }
 
+// 再生モード（素材の再生が終わった時の挙動）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PlayMode {
+    #[default]
+    Loop, // 通常ループ
+    PingPong, // 往復再生
+    OneShot,  // 1回再生して停止
+}
+
 // ============================================================
 // 保存する側（project.json）
 // ============================================================
@@ -206,11 +216,22 @@ pub struct TrackData {
     pub effects: Vec<TrackEffect>, // トラック個別エフェクト（第2段階、第1段階は空）
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Transform2D {
+    pub pos_x: f32,    // 位置X (-1.0〜1.0, 中央 = 0.0)
+    pub pos_y: f32,    // 位置Y (-1.0〜1.0, 中央 = 0.0)
+    pub scale: f32,    // 拡大率（比率そのままで出力いっぱい = 1.0）
+    pub rotation: f32, // 回転角 (0.0〜360.0)
+    pub flip_h: bool,  // 左右反転
+    pub flip_v: bool,  // 上下反転
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlotData {
     pub asset_id: Option<AssetId>, // 空なら None
-    pub scale: f32,                // 拡大率（比率そのままで出力いっぱい = 1.0）
+    pub transform: Transform2D,    // 位置・拡大・回転・反転
     pub speed: f32,                // 再生速度
+    pub play_mode: PlayMode,       // ループ / 往復 / ワンショット
     pub source_bpm: Option<f32>,   // 第2段階：動画元のBPM
 }
 
@@ -400,6 +421,42 @@ impl SceneData {
     }
 }
 
+impl SceneData {
+    pub fn deck(&self, side: DeckSide) -> &DeckData {
+        match side {
+            DeckSide::A => &self.deck_a,
+            DeckSide::B => &self.deck_b,
+        }
+    }
+
+    pub fn deck_mut(&mut self, side: DeckSide) -> &mut DeckData {
+        match side {
+            DeckSide::A => &mut self.deck_a,
+            DeckSide::B => &mut self.deck_b,
+        }
+    }
+
+    // シーン内（A/B 両方）に Solo のトラックが1本でもあるか
+    pub fn any_solo(&self) -> bool {
+        self.deck_a
+            .tracks
+            .iter()
+            .chain(self.deck_b.tracks.iter())
+            .any(|t| t.solo)
+    }
+
+    // Mute (M) / Solo (S) の共通判定。描画・再生・UI の暗転表示は全部これを使う
+    //   Mute なら非表示
+    //   どこかに Solo があれば、Solo のトラックだけ表示（Solo はシーン全体で判定）
+    pub fn is_track_visible(&self, side: DeckSide, track: usize) -> bool {
+        let t = &self.deck(side).tracks[track];
+        if t.mute {
+            return false;
+        }
+        !self.any_solo() || t.solo
+    }
+}
+
 impl Default for DeckData {
     fn default() -> Self {
         Self {
@@ -460,12 +517,26 @@ impl TrackData {
     }
 }
 
+impl Default for Transform2D {
+    fn default() -> Self {
+        Self {
+            pos_x: 0.0,
+            pos_y: 0.0,
+            scale: 1.0, // 0.0 ではなく 1.0
+            rotation: 0.0,
+            flip_h: false,
+            flip_v: false,
+        }
+    }
+}
+
 impl Default for SlotData {
     fn default() -> Self {
         Self {
             asset_id: None,
-            scale: 1.0,
+            transform: Transform2D::default(),
             speed: 1.0, // 0.0 ではなく 1.0
+            play_mode: PlayMode::default(),
             source_bpm: None,
         }
     }
@@ -485,6 +556,7 @@ pub struct Runtime {
     pub main_out: Option<egui::TextureHandle>, // メインアウトの1フレーム
     pub a_out: Option<egui::TextureHandle>,    // A アウトの1フレーム
     pub b_out: Option<egui::TextureHandle>,    // B アウトの1フレーム
+    pub thumbnails: HashMap<AssetId, egui::TextureHandle>, // 素材サムネイルの置き場
 }
 
 // Standby は最大1つ（Active は Project.active_scene が持つ）

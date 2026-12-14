@@ -137,9 +137,16 @@ Solo（S）
 
 素材
     素材パレットのどれと結びついているか（空なら None）。　asset_id: Option<AssetId>　保存○
-拡大率
-    比率そのままで出力解像度いっぱいが 1.0。　scale: f32　保存○
-再生速度
+変形（位置・拡大・回転・反転）
+    transform: Transform2D { pos_x, pos_y, scale, rotation, flip_h, flip_v } 保存○
+    pos_x / pos_y：位置オフセット -1.0〜1.0（中央 = 0.0）
+    scale    ：拡大率（比率そのままで出力解像度いっぱいが 1.0）
+    rotation   ：回転角 0.0〜360.0
+    flip_h / flip_v：左右反転 / 上下反転（bool）
+再生モード
+    ループ方法。 play_mode: PlayMode 保存○
+    PlayMode：Loop（通常ループ）, PingPong（往復再生）, OneShot（1回再生して停止）
+再生速度   
     初期値 1.0。同じ素材でもブロックごとに変えられるよう、素材側ではなくブロック側に持つ。
     speed: f32　保存○
 動画元のBPM（第2段階）

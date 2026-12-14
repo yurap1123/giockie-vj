@@ -153,3 +153,74 @@ pub fn extract_thumbnail(path: &Path) -> Option<VideoFrame> {
     let _ = child.wait();
     result
 }
+
+// ============================================================
+// 複数トラック再生（担当：映像・GPU チーム。今は空の関数だけ）
+// ============================================================
+
+use crate::types::{AssetData, AssetKind, DeckSide, SceneData, SceneId};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+// [Vid] / [Pic] をまとめて扱う部品
+// Pic も「1フレームの動画」として /hap/ に入っているので、どちらも再生するファイルのパスを返す
+// Spout は ffmpeg で再生しないので None
+pub fn asset_media_path(asset: &AssetData, workspace: &Path) -> Option<PathBuf> {
+    match asset.kind {
+        AssetKind::Hap | AssetKind::Pic => Some(workspace.join(&asset.source)),
+        AssetKind::Spout => None,
+    }
+}
+
+// Active シーンの全トラックのプレイヤーを持つ
+#[derive(Default)]
+pub struct PlayManager {
+    players: HashMap<(DeckSide, usize), VideoPlayer>,
+}
+
+impl PlayManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    // Active シーンを見て、再生すべきトラックだけ play / 不要なものは stop する
+    pub fn sync_scene(&mut self, scene: &SceneData, assets: &[AssetData], workspace: &Path) {
+        let _ = (scene, assets, workspace);
+        // TODO
+    }
+
+    // 届いている最新フレームを回収して描画へ渡す
+    pub fn collect_frames(&self) -> HashMap<(DeckSide, usize), VideoFrame> {
+        let mut out = HashMap::new();
+        for (key, player) in &self.players {
+            if let Some(frame) = player.try_recv_latest_frame() {
+                out.insert(*key, frame);
+            }
+        }
+        out
+    }
+}
+
+// Standby の裏読み込みの結果通知（S 点滅 → 点灯 に使う）
+pub enum StandbyResult {
+    Ready { scene: SceneId, manager: PlayManager },
+    Failed { scene: SceneId, error: String },
+}
+
+// S 点滅中の裏読み込み。終わったら Receiver に1回だけ結果が届く
+pub fn start_standby_preload(
+    scene: SceneData,
+    assets: Vec<AssetData>,
+    workspace: PathBuf,
+) -> Receiver<StandbyResult> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut manager = PlayManager::new();
+        manager.sync_scene(&scene, &assets, &workspace); // TODO: 本当の先読み
+        let _ = tx.send(StandbyResult::Ready {
+            scene: scene.id,
+            manager,
+        });
+    });
+    rx
+}

@@ -1,5 +1,8 @@
 mod app; // ← src/app.rs を読み込む宣言（C++の #include に相当）
+mod clock; // BPM・tap・LFO
 mod player; //playerをインクルード
+mod project; // 保存・ファイル管理
+mod render; // GPU 合成
 mod types; //typesをインクルード
 
 use app::GiockieTestApp;
