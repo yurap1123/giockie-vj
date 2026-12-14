@@ -8,29 +8,72 @@
 #![allow(dead_code)]
 
 use crate::types::{AssetData, AssetId, AssetKind, Project};
+use directories::ProjectDirs;
+use ffmpeg_sidecar::command::FfmpegCommand;
+use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use zip::ZipArchive;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
+// 取り込める拡張子（小文字）
 const VIDEO_EXTS: &[&str] = &["mov", "mp4", "m4v", "avi", "mkv", "webm", "wmv"];
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif", "webp"];
 
 // AppData\Local\giockie-vj\workspace を取得（無ければ作る）
 pub fn get_workspace_dir() -> PathBuf {
-    // TODO: directories::ProjectDirs を使う
-    let dir = std::env::temp_dir().join("giockie-vj").join("workspace");
-    let _ = std::fs::create_dir_all(dir.join("hap"));
+    let base = ProjectDirs::from("com", "giocatories", "giockie-vj")
+        .map(|dirs| dirs.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("giockie-vj"));
+
+    let dir = base.join("workspace");
+    let _ = fs::create_dir_all(dir.join("hap"));
     dir
+}
+
+/// 動画を FFmpeg で HAP (.mov) に変換する
+fn convert_to_hap(src_path: &Path, dest_path: &Path) -> Result<(), String> {
+    // -c:v hap       : 映像コーデックを HAP にする
+    // -format hap    : 標準の HAP 形式（Snappy圧縮で高速デコード）
+    // -an            : 音声トラックを除去（VJ用途では不要＆軽量化）
+    // -y             : 同名ファイルがあれば上書き
+    let status = FfmpegCommand::new()
+        .args(["-y"])
+        .input(src_path.to_string_lossy().as_ref())
+        .args(["-c:v", "hap", "-format", "hap", "-an"])
+        .output(dest_path.to_string_lossy().as_ref())
+        .spawn()
+        .map_err(|e| format!("FFmpeg の起動に失敗しました: {e}"))?
+        .wait()
+        .map_err(|e| format!("FFmpeg の終了待機に失敗しました: {e}"))?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "FFmpeg がエラー終了しました (code: {:?})",
+            status.code()
+        ))
+    }
 }
 
 // D&D 時に /hap/ へコピー＆必要なら HAP 変換して、素材パレットに入れる AssetData を返す
 // （id は呼んだ側で振り直してよい）
-//
-// Step 0 の最小版：/hap/ へそのままコピーするだけ
-//   TODO: HAP .mov への変換 / Pic を1フレームの動画へ変換
+// ⚠ HAP 変換は時間がかかるので UI スレッドから直接呼ばない（start_import を使う）
 pub fn import_to_hap(src_path: &Path, workspace: &Path) -> Result<AssetData, String> {
+    if !src_path.is_file() {
+        return Err(format!("ファイルが見つかりません: {}", src_path.display()));
+    }
+
+    // 1. 拡張子から Vid(Hap) か Pic か判定
     let ext = src_path
         .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+
+    // 動画でも画像でもないファイルは取り込まない
     let kind = if VIDEO_EXTS.contains(&ext.as_str()) {
         AssetKind::Hap
     } else if IMAGE_EXTS.contains(&ext.as_str()) {
@@ -39,39 +82,265 @@ pub fn import_to_hap(src_path: &Path, workspace: &Path) -> Result<AssetData, Str
         return Err(format!("対応していないファイルです: {}", src_path.display()));
     };
 
-    let file_name = src_path
-        .file_name()
-        .ok_or_else(|| format!("ファイル名がありません: {}", src_path.display()))?;
+    // 2. コピー先フォルダ (workspace/hap) を確保
     let hap_dir = workspace.join("hap");
-    std::fs::create_dir_all(&hap_dir).map_err(|e| format!("hap フォルダを作れません: {e}"))?;
+    fs::create_dir_all(&hap_dir).map_err(|e| format!("hapフォルダ作成失敗: {e}"))?;
 
-    // 同じ名前が既にあれば「名前_1.mov」「名前_2.mov」…にずらす
-    let stem = Path::new(file_name)
+    let stem = src_path
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut dest_name = file_name.to_string_lossy().into_owned();
-    let mut n = 1;
-    while hap_dir.join(&dest_name).exists() {
-        dest_name = format!("{stem}_{n}.{ext}");
-        n += 1;
+        .and_then(|s| s.to_str())
+        .unwrap_or("asset");
+
+    // 3. 動画なら出力拡張子を .mov にする（画像は元拡張子のまま）
+    let out_ext = match kind {
+        AssetKind::Hap => "mov",
+        AssetKind::Pic => ext.as_str(),
+        _ => ext.as_str(),
+    };
+
+    // 重複回避のファイル名決定
+    let mut dest_name = if out_ext.is_empty() {
+        stem.to_owned()
+    } else {
+        format!("{stem}.{out_ext}")
+    };
+    let mut dest_path = hap_dir.join(&dest_name);
+    if dest_path.exists() {
+        let mut count = 1u32;
+        loop {
+            dest_name = if out_ext.is_empty() {
+                format!("{stem}_{count}")
+            } else {
+                format!("{stem}_{count}.{out_ext}")
+            };
+            dest_path = hap_dir.join(&dest_name);
+            if !dest_path.exists() {
+                break;
+            }
+            count += 1;
+        }
     }
 
-    std::fs::copy(src_path, hap_dir.join(&dest_name)).map_err(|e| format!("コピー失敗: {e}"))?;
+    // 4. 動画なら HAP 変換を試み、画像はそのままコピー
+    let final_name = match kind {
+        AssetKind::Hap => {
+            // 既に .mov の場合は変換を試みる（失敗時は元ファイルをそのままコピー）
+            match convert_to_hap(src_path, &dest_path) {
+                Ok(()) => dest_name,
+                Err(e) => {
+                    eprintln!("HAP変換に失敗したため元ファイルをコピーします: {e}");
+                    // 変換先と別拡張子の場合は元拡張子でコピー先を作り直す
+                    let fallback_name = src_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&dest_name)
+                        .to_owned();
+                    let fallback_path = hap_dir.join(&fallback_name);
+                    fs::copy(src_path, &fallback_path)
+                        .map_err(|copy_err| format!("コピー失敗: {copy_err}"))?;
+                    fallback_name
+                }
+            }
+        }
+        _ => {
+            fs::copy(src_path, &dest_path).map_err(|e| format!("コピー失敗: {e}"))?;
+            dest_name
+        }
+    };
 
+    // 5. AssetData として返す（source は /hap/ 内の相対パス）
     Ok(AssetData {
-        id: AssetId(0), // 呼んだ側で振り直す
+        id: AssetId(0), // 呼び出し側で採番して上書きする
         kind,
-        source: format!("hap/{dest_name}"),
+        source: format!("hap/{final_name}"),
     })
 }
 
-pub fn save_zip(project: &Project, workspace: &Path, save_path: &Path) -> Result<(), String> {
-    let _ = (project, workspace, save_path);
-    Err("save_zip: 未実装".to_owned())
+// 別スレッドでの取り込み結果（素材＋サムネ用の最初の1フレーム）
+pub struct ImportResult {
+    pub src: PathBuf,
+    pub result: Result<(AssetData, Option<crate::types::VideoFrame>), String>,
 }
 
+// D&D されたファイルを別スレッドで取り込む（HAP 変換中も UI が止まらない）
+// 終わったら tx に1回だけ結果が届く
+pub fn start_import(src: PathBuf, workspace: PathBuf, tx: std::sync::mpsc::Sender<ImportResult>) {
+    std::thread::spawn(move || {
+        let result = import_to_hap(&src, &workspace).map(|asset| {
+            let thumb = crate::player::asset_media_path(&asset, &workspace)
+                .and_then(|media| crate::player::extract_thumbnail(&media));
+            (asset, thumb)
+        });
+        let _ = tx.send(ImportResult { src, result });
+    });
+}
+
+// project.json と /hap/ を無圧縮（Stored）で ZIP 保存する
+pub fn save_zip(project: &Project, workspace: &Path, save_path: &Path) -> Result<(), String> {
+    // 1. 保存先の親フォルダが無ければ作っておく
+    if let Some(parent) = save_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("保存先フォルダ作成失敗: {e}"))?;
+    }
+
+    // 2. ZIP ファイルを作成
+    let file = fs::File::create(save_path).map_err(|e| format!("ZIP作成失敗: {e}"))?;
+    let mut zip = ZipWriter::new(file);
+
+    // 無圧縮（Stored）オプション：動画(HAP)を高速にそのまま固める
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+    // 3. project.json を書き込む
+    let json_bytes =
+        serde_json::to_vec_pretty(project).map_err(|e| format!("project.json の変換失敗: {e}"))?;
+    zip.start_file("project.json", options)
+        .map_err(|e| format!("ZIP内 project.json 作成失敗: {e}"))?;
+    zip.write_all(&json_bytes)
+        .map_err(|e| format!("ZIP内 project.json 書込失敗: {e}"))?;
+
+    // 4. workspace/hap/ 内のファイルをすべて書き込む
+    let hap_dir = workspace.join("hap");
+    if hap_dir.is_dir() {
+        let entries =
+            fs::read_dir(&hap_dir).map_err(|e| format!("hapフォルダ読み込み失敗: {e}"))?;
+
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("ファイル情報取得失敗: {e}"))?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+
+            let zip_entry_name = format!("hap/{file_name}");
+            zip.start_file(&zip_entry_name, options)
+                .map_err(|e| format!("ZIPエントリ作成失敗 ({zip_entry_name}): {e}"))?;
+
+            let mut src_file =
+                fs::File::open(&path).map_err(|e| format!("素材ファイルが開けません: {e}"))?;
+            io::copy(&mut src_file, &mut zip)
+                .map_err(|e| format!("ZIP書込失敗 ({zip_entry_name}): {e}"))?;
+        }
+    }
+
+    // 5. ZIP を確定して閉じる
+    zip.finish().map_err(|e| format!("ZIP確定失敗: {e}"))?;
+
+    Ok(())
+}
+
+// ZIP を workspace に展開して Project を読み込む
 pub fn load_zip(zip_path: &Path, workspace: &Path) -> Result<Project, String> {
-    let _ = (zip_path, workspace);
-    Err("load_zip: 未実装".to_owned())
+    if !zip_path.is_file() {
+        return Err(format!(
+            "ZIPファイルが見つかりません: {}",
+            zip_path.display()
+        ));
+    }
+
+    // 1. ZIP を開く
+    let file = fs::File::open(zip_path).map_err(|e| format!("ZIPオープン失敗: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("ZIP読み込み失敗: {e}"))?;
+
+    // 2. 展開先（workspace/hap）をクリーンな状態にして作り直す
+    let hap_dir = workspace.join("hap");
+    if hap_dir.exists() {
+        let _ = fs::remove_dir_all(&hap_dir);
+    }
+    fs::create_dir_all(&hap_dir).map_err(|e| format!("hapフォルダ作成失敗: {e}"))?;
+
+    let mut project: Option<Project> = None;
+
+    // 3. ZIP 内の全エントリを順番に展開
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("ZIPエントリ取得失敗 ({i}): {e}"))?;
+
+        // 不正なパス（../ など）を弾くための安全なパス取得
+        let Some(rel_path) = entry.enclosed_name() else {
+            continue;
+        };
+
+        if entry.is_dir() {
+            let out_dir = workspace.join(&rel_path);
+            fs::create_dir_all(&out_dir).map_err(|e| format!("フォルダ作成失敗: {e}"))?;
+            continue;
+        }
+
+        if rel_path == Path::new("project.json") {
+            // project.json はそのまま読み込んで Project に復元
+            let mut json_str = String::new();
+            entry
+                .read_to_string(&mut json_str)
+                .map_err(|e| format!("project.json 読み込み失敗: {e}"))?;
+            let loaded: Project = serde_json::from_str(&json_str)
+                .map_err(|e| format!("project.json の解析失敗: {e}"))?;
+            project = Some(loaded);
+        } else {
+            // hap/ 以下の素材ファイルは workspace/ へストリーム書き出し
+            let out_path = workspace.join(&rel_path);
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("親フォルダ作成失敗: {e}"))?;
+            }
+            let mut out_file =
+                fs::File::create(&out_path).map_err(|e| format!("展開ファイル作成失敗: {e}"))?;
+            io::copy(&mut entry, &mut out_file).map_err(|e| format!("展開書き込み失敗: {e}"))?;
+        }
+    }
+
+    // 4. project.json が入っていたかチェックして返す
+    project.ok_or_else(|| "ZIP内に project.json が見つかりません".to_owned())
+}
+
+// テスト用（cargo test で動作確認用、一応残す）
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_import_save_and_load_zip() {
+        // 1. テスト用の仮フォルダを作成（普段の AppData を汚さない）
+        let temp_root = std::env::temp_dir().join("giockie_project_test");
+        let _ = fs::remove_dir_all(&temp_root);
+        let src_dir = temp_root.join("src");
+        let work_dir = temp_root.join("workspace");
+        let zip_path = temp_root.join("test_set.giockie");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        // 2. ダミーの画像ファイルを作って import_to_hap をテスト
+        let dummy_file = src_dir.join("sample.png");
+        fs::write(&dummy_file, b"dummy image bytes").unwrap();
+
+        let asset = import_to_hap(&dummy_file, &work_dir).expect("import_to_hap に失敗");
+        assert_eq!(asset.source, "hap/sample.png");
+        assert!(work_dir.join("hap").join("sample.png").is_file());
+
+        // 3. Project に素材を入れて save_zip をテスト
+        let mut project = Project::default();
+        project.assets.push(asset);
+
+        save_zip(&project, &work_dir, &zip_path).expect("save_zip に失敗");
+        assert!(zip_path.is_file());
+
+        // 4. load_zip で別のワークスペースに解凍して中身が一致するか確認
+        let load_work_dir = temp_root.join("loaded_workspace");
+        fs::create_dir_all(&load_work_dir).unwrap();
+
+        let loaded = load_zip(&zip_path, &load_work_dir).expect("load_zip に失敗");
+        assert_eq!(loaded.assets.len(), 1);
+        assert_eq!(loaded.assets[0].source, "hap/sample.png");
+
+        // 解凍されたファイルの中身も一致しているか確認
+        let loaded_bytes = fs::read(load_work_dir.join("hap").join("sample.png")).unwrap();
+        assert_eq!(loaded_bytes, b"dummy image bytes");
+
+        // 後片付け
+        let _ = fs::remove_dir_all(&temp_root);
+    }
 }
