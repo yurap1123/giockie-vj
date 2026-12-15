@@ -62,6 +62,8 @@ pub struct GiockieTestApp {
     pub play: PlayManager,                  // Active シーンのプレイヤー群
     pub standby_play: Option<PlayManager>,  // Standby で先読み済みのプレイヤー群（S 点灯中だけ Some）
     pub settings: AppSettings, // 環境設定（TODO: settings.json から読む。今は初期値）
+    pub settings_open: bool,      // 設定ウィンドウを開いているか
+    pub settings_tab: SettingsTab, // 設定ウィンドウのどのタブを見ているか
     pub renderer: Option<VjRenderer>, // GPU 合成（wgpu が使えないときは None で、出力は空）
     pub outputs: RenderOutputs,
     pub status_text: String,
@@ -79,6 +81,13 @@ pub struct PendingImport {
     pub job: u64,
     pub name: String,
     pub kind: AssetKind,
+}
+
+// 設定ウィンドウのタブ
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Environment,   // 環境設定（PCごと）
+    MasterEffects, // マスターエフェクト（プロジェクト設定）
 }
 
 // 画面右下に出すお知らせ
@@ -120,6 +129,8 @@ impl Default for GiockieTestApp {
             play: PlayManager::new(),
             standby_play: None,
             settings: AppSettings::default(),
+            settings_open: false,
+            settings_tab: SettingsTab::Environment,
             renderer: None,
             outputs: RenderOutputs::default(),
             status_text: ffmpeg_status,
@@ -408,6 +419,9 @@ impl GiockieTestApp {
             ui.vertical(|ui| {
                 ui.label("出力");
                 monitor(ui, egui::vec2(320.0, 180.0), self.outputs.main, "Main");
+                // マスターOpacity（トラックと同じ見た目の横フェーダー。上段の高さに収まる細さ）
+                opacity_bar(ui, &mut self.project.master_opacity, 320.0, 10.0)
+                    .on_hover_text("マスターOpacity（Main を黒に向かって下げる）");
             });
             // A出力 / B出力
             ui.vertical(|ui| {
@@ -429,7 +443,14 @@ impl GiockieTestApp {
     fn effect_panel(&mut self, ui: &mut egui::Ui) {
         ui.vertical(|ui| {
             ui.set_width(260.0);
-            ui.strong("Efect（Master）");
+            ui.horizontal(|ui| {
+                ui.strong("Efect（Master）");
+                // 設定ウィンドウのマスターエフェクトのタブへ飛ぶ
+                if ui.small_button("編集").on_hover_text("設定のマスターエフェクトのタブを開く").clicked() {
+                    self.settings_open = true;
+                    self.settings_tab = SettingsTab::MasterEffects;
+                }
+            });
             egui::ScrollArea::vertical()
                 .id_salt("effects")
                 .max_height(TOP_HEIGHT - 30.0)
@@ -501,7 +522,16 @@ impl GiockieTestApp {
             .map(|id| self.asset_name(id));
 
         ui.vertical(|ui| {
-            ui.strong("そざい setting");
+            ui.horizontal(|ui| {
+                ui.strong("そざい setting");
+                // 画面右上：設定ウィンドウ（環境設定）を開く
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("設定").on_hover_text("設定ウィンドウを開く").clicked() {
+                        self.settings_open = true;
+                        self.settings_tab = SettingsTab::Environment;
+                    }
+                });
+            });
             ui.weak(format!("{} / track {} / block {}", deck_name(side), track + 1, slot + 1));
             let s = &mut self.project.scenes[idx].deck_mut(side).tracks[track].slots[slot];
             let Some(name) = asset_name else {
@@ -1219,6 +1249,139 @@ impl GiockieTestApp {
         }
     }
 
+    // 設定ウィンドウ（仕様たたき台「8.設定・右上メニュー」）
+    //   [環境設定] PCごと（AppSettings）。TODO: settings.json への保存はまだ（アプリを閉じると戻る）
+    //   [マスターエフェクト] プロジェクト設定。プリセットの中身を写して Project.master_effects に並べる
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("設定")
+            .open(&mut open)
+            .collapsible(false)
+            .default_size([420.0, 320.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Environment, "環境設定");
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::MasterEffects, "マスターエフェクト");
+                });
+                ui.separator();
+                match self.settings_tab {
+                    SettingsTab::Environment => self.settings_environment(ui),
+                    SettingsTab::MasterEffects => self.settings_master_effects(ui),
+                }
+            });
+        self.settings_open = open;
+    }
+
+    fn settings_environment(&mut self, ui: &mut egui::Ui) {
+        ui.weak("PC ごとの設定（プロジェクトには入りません）。※ まだファイルに保存されません");
+        ui.add_space(4.0);
+        egui::Grid::new("env_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            let s = &mut self.settings;
+            ui.label("出力解像度");
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("output_res")
+                    .selected_text(format!("{}×{}", s.output_width, s.output_height))
+                    .show_ui(ui, |ui| {
+                        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+                            if ui.selectable_label(s.output_width == w && s.output_height == h, format!("{w}×{h}")).clicked() {
+                                s.output_width = w;
+                                s.output_height = h;
+                            }
+                        }
+                    });
+                ui.add(egui::DragValue::new(&mut s.output_width).range(16..=7680));
+                ui.label("×");
+                ui.add(egui::DragValue::new(&mut s.output_height).range(16..=4320));
+            });
+            ui.end_row();
+
+            ui.label("Mute の動作");
+            ui.add_enabled_ui(false, |ui| {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut s.mute_mode, MuteMode::StopPlayback, "再生を止める");
+                    ui.radio_value(&mut s.mute_mode, MuteMode::HideOnly, "描画しないだけ");
+                });
+            })
+            .response
+            .on_disabled_hover_text("まだ動作に反映していません（今は「再生を止める」）");
+            ui.end_row();
+
+            ui.label("エフェクトのプリセット");
+            ui.vertical(|ui| {
+                for p in &s.effect_presets {
+                    let fx_name = p.effect.def().name;
+                    if p.name == fx_name {
+                        ui.label(p.name.as_str());
+                    } else {
+                        ui.label(format!("{}（{fx_name}）", p.name));
+                    }
+                }
+                ui.weak("編集はトラックエフェクト（第2段階）から");
+            });
+            ui.end_row();
+        });
+    }
+
+    fn settings_master_effects(&mut self, ui: &mut egui::Ui) {
+        ui.weak("このプロジェクトの Efect（Master）に並ぶもの。プリセットの中身を写して保存します");
+        ui.add_space(4.0);
+        let list = &mut self.project.master_effects;
+        let n = list.len();
+        let mut action: Option<(usize, i32)> = None; // (番号, -1 上へ / +1 下へ / 0 削除)
+        egui::Grid::new("master_fx_list").num_columns(4).striped(true).show(ui, |ui| {
+            for (i, fx) in list.iter().enumerate() {
+                ui.label(format!("{}", i + 1));
+                ui.label(fx.name.as_str());
+                let knob = match fx.knob_mode {
+                    MasterKnob::Mix => "ノブ = MIX".to_owned(),
+                    MasterKnob::Param(p) => {
+                        let label = fx.effect.def().params.get(p).map(|d| d.label).unwrap_or("?");
+                        format!("ノブ = {label}")
+                    }
+                };
+                ui.weak(knob);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(i > 0, egui::Button::new("↑").small()).clicked() {
+                        action = Some((i, -1));
+                    }
+                    if ui.add_enabled(i + 1 < n, egui::Button::new("↓").small()).clicked() {
+                        action = Some((i, 1));
+                    }
+                    if ui.small_button("×").clicked() {
+                        action = Some((i, 0));
+                    }
+                });
+                ui.end_row();
+            }
+        });
+        match action {
+            Some((i, 0)) => {
+                list.remove(i);
+            }
+            Some((i, d)) => list.swap(i, (i as i32 + d) as usize),
+            None => {}
+        }
+        if list.is_empty() {
+            ui.weak("（マスターエフェクトなし）");
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("プリセットから追加：");
+            egui::ComboBox::from_id_salt("add_master_fx")
+                .selected_text("選ぶ…")
+                .show_ui(ui, |ui| {
+                    for p in &self.settings.effect_presets {
+                        if ui.selectable_label(false, p.name.as_str()).clicked() {
+                            self.project.master_effects.push(MasterEffect::from_preset(p));
+                        }
+                    }
+                });
+        });
+    }
+
     // 映像の毎フレーム処理：再生するトラックを合わせる → 最新フレームを回収 → GPU で合成（render.rs）
     fn update_video(&mut self, ctx: &egui::Context) {
         let idx = self.active_index();
@@ -1265,6 +1428,7 @@ impl eframe::App for GiockieTestApp {
         self.poll_standby();
         self.handle_file_drop(&ctx);
         self.show_notices(&ctx);
+        self.settings_window(&ctx);
         self.update_video(&ctx);
         ctx.request_repaint(); // BPM ランプと S 点滅のため常に再描画
 

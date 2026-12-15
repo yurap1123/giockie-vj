@@ -146,6 +146,10 @@ GPU 合成（src/render.rs）
                   mute_mode: MuteMode（StopPlayback 再生を止める / HideOnly 描画しないだけ）,
                   effect_presets: Vec<EffectPreset> }　環境設定○（プロジェクトには入らない）
     TODO：MIDI の割り当て、Link の設定。settings.json の読み書きはまだ
+設定ウィンドウ
+    GiockieTestApp.settings_open: bool / settings_tab: SettingsTab（Environment / MasterEffects）　保存×
+    開く場所：そざい setting の見出しの右端 [設定]（環境設定のタブ）、Efect（Master）の横 [編集]（マスターエフェクトのタブ）
+    出力解像度は変えるとすぐ合成用テクスチャが作り直される。Mute の動作はまだ動作に反映していないので押せない
 UIの「今どこを選択中か」
     GiockieTestApp.ui_sel: UiSelection　保存×
     UiSelection {
