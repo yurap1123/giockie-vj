@@ -59,12 +59,12 @@ pub struct GiockieTestApp {
     pub thumbnails: HashMap<AssetId, egui::TextureHandle>, // 素材サムネイルの置き場
     pub clock: ClockEngine,
     pub beat: BeatClock,
-    pub play: PlayManager,                  // Active シーンのプレイヤー群
-    pub standby_play: Option<PlayManager>,  // Standby で先読み済みのプレイヤー群（S 点灯中だけ Some）
-    pub settings: AppSettings, // 環境設定（TODO: settings.json から読む。今は初期値）
-    pub settings_open: bool,      // 設定ウィンドウを開いているか
-    pub settings_tab: SettingsTab, // 設定ウィンドウのどのタブを見ているか
-    pub renderer: Option<VjRenderer>, // GPU 合成（wgpu が使えないときは None で、出力は空）
+    pub play: PlayManager,                 // Active シーンのプレイヤー群
+    pub standby_play: Option<PlayManager>, // Standby で先読み済みのプレイヤー群（S 点灯中だけ Some）
+    pub settings: AppSettings,             // 環境設定（TODO: settings.json から読む。今は初期値）
+    pub settings_open: bool,               // 設定ウィンドウを開いているか
+    pub settings_tab: SettingsTab,         // 設定ウィンドウのどのタブを見ているか
+    pub renderer: Option<VjRenderer>,      // GPU 合成（wgpu が使えないときは None で、出力は空）
     pub outputs: RenderOutputs,
     pub status_text: String,
     // D&D の取り込み（別スレッド）の結果受け取り口と、処理中の件数
@@ -222,7 +222,13 @@ fn stepper(ui: &mut egui::Ui, label: &str, value: &mut u8, min: u8, max: u8) {
 }
 
 // 角丸の四角いボタン（S / M / ■ / C / 鍵）。on のときは on_color で塗る
-fn square_button(ui: &mut egui::Ui, text: &str, size: f32, on: bool, on_color: egui::Color32) -> egui::Response {
+fn square_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    size: f32,
+    on: bool,
+    on_color: egui::Color32,
+) -> egui::Response {
     let (fill, fg) = if on {
         (on_color, egui::Color32::BLACK)
     } else {
@@ -230,9 +236,14 @@ fn square_button(ui: &mut egui::Ui, text: &str, size: f32, on: bool, on_color: e
     };
     ui.add_sized(
         [size, size],
-        egui::Button::new(egui::RichText::new(text).size(size * 0.6).color(fg).strong())
-            .fill(fill)
-            .corner_radius(4.0),
+        egui::Button::new(
+            egui::RichText::new(text)
+                .size(size * 0.6)
+                .color(fg)
+                .strong(),
+        )
+        .fill(fill)
+        .corner_radius(4.0),
     )
 }
 
@@ -254,8 +265,15 @@ fn hold_button(ui: &mut egui::Ui, text: &str, size: f32) -> bool {
         egui::pos2(r.rect.left(), egui::lerp(r.rect.bottom()..=r.rect.top(), t)),
         r.rect.max,
     );
-    ui.painter().rect_filled(fill, 4.0, C_MUTE.gamma_multiply(0.6));
-    ui.painter().text(r.rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size * 0.6), egui::Color32::WHITE);
+    ui.painter()
+        .rect_filled(fill, 4.0, C_MUTE.gamma_multiply(0.6));
+    ui.painter().text(
+        r.rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(size * 0.6),
+        egui::Color32::WHITE,
+    );
     if t >= 1.0 {
         ui.data_mut(|d| d.insert_temp(id, f64::NAN));
         return true;
@@ -276,11 +294,19 @@ fn paint_grip(painter: &egui::Painter, pos: egui::Pos2) {
 
 // 鍵のマーク。closed = true で閉じた鍵、false で開いた鍵（つるの右側が外れている）
 fn paint_lock_icon(painter: &egui::Painter, c: egui::Pos2, closed: bool) {
-    let col = if closed { egui::Color32::BLACK } else { egui::Color32::from_gray(170) };
+    let col = if closed {
+        egui::Color32::BLACK
+    } else {
+        egui::Color32::from_gray(170)
+    };
     let stroke = egui::Stroke::new(1.3, col);
     let body = egui::Rect::from_center_size(c + egui::vec2(0.0, 2.0), egui::vec2(8.0, 6.0));
     // つる（半円）。閉じている時は本体の真上、開いている時は左にずらす
-    let center = if closed { c + egui::vec2(0.0, -1.0) } else { c + egui::vec2(-0.5, -3.0) };
+    let center = if closed {
+        c + egui::vec2(0.0, -1.0)
+    } else {
+        c + egui::vec2(-0.5, -3.0)
+    };
     let pts: Vec<egui::Pos2> = (0..=12)
         .map(|i| {
             let a = std::f32::consts::PI + i as f32 * std::f32::consts::PI / 12.0;
@@ -292,7 +318,10 @@ fn paint_lock_icon(painter: &egui::Painter, c: egui::Pos2, closed: bool) {
         painter.rect_filled(body, 1.5, col);
     } else {
         painter.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Middle);
-        painter.line_segment([c + egui::vec2(-3.3, -3.0), c + egui::vec2(-3.3, -1.0)], stroke);
+        painter.line_segment(
+            [c + egui::vec2(-3.3, -3.0), c + egui::vec2(-3.3, -1.0)],
+            stroke,
+        );
     }
 }
 
@@ -324,8 +353,21 @@ fn paint_block_name(ui: &egui::Ui, block: egui::Rect, name: &str) {
         egui::pos2(block.right() - 1.0, block.bottom() - 1.0),
     );
     let painter = ui.painter_at(block);
-    painter.rect_filled(band, egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, egui::Color32::from_black_alpha(160));
-    painter.galley(egui::pos2(block.left() + 3.0, band.top() + 1.0), galley, egui::Color32::WHITE);
+    painter.rect_filled(
+        band,
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 4,
+            se: 4,
+        },
+        egui::Color32::from_black_alpha(160),
+    );
+    painter.galley(
+        egui::pos2(block.left() + 3.0, band.top() + 1.0),
+        galley,
+        egui::Color32::WHITE,
+    );
 }
 
 // トラック並べ替え（六点ドラッグ）の荷物
@@ -339,7 +381,8 @@ struct TrackDrag {
 fn opacity_bar(ui: &mut egui::Ui, value: &mut f32, width: f32, height: f32) -> egui::Response {
     let bar_h = (height * 0.55).round();
     let handle = egui::vec2(height * 0.85, height);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, handle.y), egui::Sense::click_and_drag());
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(width, handle.y), egui::Sense::click_and_drag());
 
     // つまみの中心が動ける範囲
     let x_min = rect.left() + handle.x / 2.0;
@@ -359,23 +402,38 @@ fn opacity_bar(ui: &mut egui::Ui, value: &mut f32, width: f32, height: f32) -> e
         egui::pos2(rect.right() - handle.x / 2.0, rect.center().y + bar_h / 2.0),
     );
     painter.rect_filled(bar, bar_h / 2.0, egui::Color32::from_gray(40));
-    let filled = egui::Rect::from_min_max(bar.min, egui::pos2(hx.max(bar.left() + bar_h), bar.max.y));
+    let filled =
+        egui::Rect::from_min_max(bar.min, egui::pos2(hx.max(bar.left() + bar_h), bar.max.y));
     painter.rect_filled(filled, bar_h / 2.0, C_OPACITY);
     // 目盛り
     let tick = egui::Stroke::new(1.0, egui::Color32::from_black_alpha(40));
     for i in 1..10 {
         let x = egui::lerp(bar.left()..=bar.right(), i as f32 / 10.0);
         if x < filled.right() {
-            painter.line_segment([egui::pos2(x, bar.top() + 2.0), egui::pos2(x, bar.bottom() - 2.0)], tick);
+            painter.line_segment(
+                [
+                    egui::pos2(x, bar.top() + 2.0),
+                    egui::pos2(x, bar.bottom() - 2.0),
+                ],
+                tick,
+            );
         }
     }
     // つまみ
     let h_rect = egui::Rect::from_center_size(egui::pos2(hx, rect.center().y), handle);
     painter.rect_filled(h_rect, 5.0, egui::Color32::from_rgb(44, 42, 56));
-    painter.rect_stroke(h_rect, 5.0, egui::Stroke::new(1.0, egui::Color32::from_gray(80)), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        h_rect,
+        5.0,
+        egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
+        egui::StrokeKind::Inside,
+    );
     let inset = handle.x * 0.25;
     painter.line_segment(
-        [egui::pos2(h_rect.left() + inset, h_rect.center().y), egui::pos2(h_rect.right() - inset, h_rect.center().y)],
+        [
+            egui::pos2(h_rect.left() + inset, h_rect.center().y),
+            egui::pos2(h_rect.right() - inset, h_rect.center().y),
+        ],
         egui::Stroke::new(2.0, C_HANDLE_LINE),
     );
 
@@ -446,7 +504,11 @@ impl GiockieTestApp {
             ui.horizontal(|ui| {
                 ui.strong("Efect（Master）");
                 // 設定ウィンドウのマスターエフェクトのタブへ飛ぶ
-                if ui.small_button("編集").on_hover_text("設定のマスターエフェクトのタブを開く").clicked() {
+                if ui
+                    .small_button("編集")
+                    .on_hover_text("設定のマスターエフェクトのタブを開く")
+                    .clicked()
+                {
                     self.settings_open = true;
                     self.settings_tab = SettingsTab::MasterEffects;
                 }
@@ -516,7 +578,11 @@ impl GiockieTestApp {
     fn asset_setting_panel(&mut self, ui: &mut egui::Ui) {
         let idx = self.active_index();
         let sel = &self.ui_sel;
-        let (side, track, slot) = (sel.selected_deck, sel.selected_track as usize, sel.selected_slot as usize);
+        let (side, track, slot) = (
+            sel.selected_deck,
+            sel.selected_track as usize,
+            sel.selected_slot as usize,
+        );
         let asset_name = self.project.scenes[idx].deck(side).tracks[track].slots[slot]
             .asset_id
             .map(|id| self.asset_name(id));
@@ -524,68 +590,113 @@ impl GiockieTestApp {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 ui.strong("そざい setting");
-                // 画面右上：設定ウィンドウ（環境設定）を開く
+                // 画面右上：保存 / 開く / 設定ウィンドウ
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("設定").on_hover_text("設定ウィンドウを開く").clicked() {
+                    if ui
+                        .small_button("設定")
+                        .on_hover_text("設定ウィンドウを開く")
+                        .clicked()
+                    {
                         self.settings_open = true;
                         self.settings_tab = SettingsTab::Environment;
                     }
+                    if ui
+                        .small_button("開く")
+                        .on_hover_text("プロジェクトZIPを読み込む (Ctrl+O)")
+                        .clicked()
+                    {
+                        self.open_project_dialog(&ui.ctx().clone());
+                    }
+                    if ui
+                        .add_enabled(self.importing.is_empty(), egui::Button::new("保存").small())
+                        .on_hover_text("プロジェクトをZIP保存する (Ctrl+S)")
+                        .clicked()
+                    {
+                        self.save_project_dialog();
+                    }
                 });
             });
-            ui.weak(format!("{} / track {} / block {}", deck_name(side), track + 1, slot + 1));
+            ui.weak(format!(
+                "{} / track {} / block {}",
+                deck_name(side),
+                track + 1,
+                slot + 1
+            ));
             let s = &mut self.project.scenes[idx].deck_mut(side).tracks[track].slots[slot];
             let Some(name) = asset_name else {
                 ui.weak("（ブロックが空です）");
                 return;
             };
             ui.label(name);
-            egui::Grid::new("slot_setting").num_columns(2).show(ui, |ui| {
-                ui.label("速度");
-                ui.add(egui::DragValue::new(&mut s.speed).speed(0.01).range(0.0..=8.0));
-                ui.end_row();
+            egui::Grid::new("slot_setting")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("速度");
+                    ui.add(
+                        egui::DragValue::new(&mut s.speed)
+                            .speed(0.01)
+                            .range(0.0..=8.0),
+                    );
+                    ui.end_row();
 
-                ui.label("再生");
-                egui::ComboBox::from_id_salt("play_mode")
-                    .selected_text(format!("{:?}", s.play_mode))
-                    .show_ui(ui, |ui| {
-                        for m in [PlayMode::Loop, PlayMode::PingPong, PlayMode::OneShot] {
-                            ui.selectable_value(&mut s.play_mode, m, format!("{m:?}"));
+                    ui.label("再生");
+                    egui::ComboBox::from_id_salt("play_mode")
+                        .selected_text(format!("{:?}", s.play_mode))
+                        .show_ui(ui, |ui| {
+                            for m in [PlayMode::Loop, PlayMode::PingPong, PlayMode::OneShot] {
+                                ui.selectable_value(&mut s.play_mode, m, format!("{m:?}"));
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("素材BPM");
+                    let mut has = s.source_bpm.is_some();
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut has, "").changed() {
+                            s.source_bpm = has.then_some(120.0);
+                        }
+                        if let Some(b) = &mut s.source_bpm {
+                            ui.add(egui::DragValue::new(b).speed(0.1).range(20.0..=300.0));
                         }
                     });
-                ui.end_row();
+                    ui.end_row();
 
-                ui.label("素材BPM");
-                let mut has = s.source_bpm.is_some();
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut has, "").changed() {
-                        s.source_bpm = has.then_some(120.0);
-                    }
-                    if let Some(b) = &mut s.source_bpm {
-                        ui.add(egui::DragValue::new(b).speed(0.1).range(20.0..=300.0));
-                    }
+                    let t = &mut s.transform;
+                    ui.label("位置");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut t.pos_x)
+                                .speed(0.01)
+                                .range(-1.0..=1.0),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut t.pos_y)
+                                .speed(0.01)
+                                .range(-1.0..=1.0),
+                        );
+                    });
+                    ui.end_row();
+                    ui.label("拡大/回転");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut t.scale)
+                                .speed(0.01)
+                                .range(0.0..=10.0),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut t.rotation)
+                                .speed(1.0)
+                                .range(0.0..=360.0),
+                        );
+                    });
+                    ui.end_row();
+                    ui.label("反転");
+                    ui.horizontal(|ui| {
+                        ui.toggle_value(&mut t.flip_h, "↔");
+                        ui.toggle_value(&mut t.flip_v, "↕");
+                    });
+                    ui.end_row();
                 });
-                ui.end_row();
-
-                let t = &mut s.transform;
-                ui.label("位置");
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut t.pos_x).speed(0.01).range(-1.0..=1.0));
-                    ui.add(egui::DragValue::new(&mut t.pos_y).speed(0.01).range(-1.0..=1.0));
-                });
-                ui.end_row();
-                ui.label("拡大/回転");
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut t.scale).speed(0.01).range(0.0..=10.0));
-                    ui.add(egui::DragValue::new(&mut t.rotation).speed(1.0).range(0.0..=360.0));
-                });
-                ui.end_row();
-                ui.label("反転");
-                ui.horizontal(|ui| {
-                    ui.toggle_value(&mut t.flip_h, "↔");
-                    ui.toggle_value(&mut t.flip_v, "↕");
-                });
-                ui.end_row();
-            });
         });
     }
 
@@ -670,7 +781,10 @@ impl GiockieTestApp {
                     self.project.assets.clone(),
                     self.workspace_dir.clone(),
                 ));
-                self.standby = Some(StandbySlot { scene: id, phase: LoadPhase::Loading });
+                self.standby = Some(StandbySlot {
+                    scene: id,
+                    phase: LoadPhase::Loading,
+                });
             }
             // 準備完了の S を押した → Active と入れ替え
             Some(s) if s.scene == id && matches!(s.phase, LoadPhase::Ready) => {
@@ -681,7 +795,9 @@ impl GiockieTestApp {
                 self.play = self.standby_play.take().unwrap_or_default();
             }
             Some(s) if s.scene == id => {} // 点滅中は待つ
-            Some(_) => self.status_text = "先に Standby を解除してください（右クリック）".to_owned(),
+            Some(_) => {
+                self.status_text = "先に Standby を解除してください（右クリック）".to_owned()
+            }
         }
     }
 
@@ -714,9 +830,13 @@ impl GiockieTestApp {
         let avail = ui.available_size();
         let deck_w = ((avail.x - FADER_WIDTH) / 2.0 - 8.0).max(200.0);
         ui.horizontal_top(|ui| {
-            ui.allocate_ui(egui::vec2(deck_w, avail.y), |ui| self.deck_panel(ui, DeckSide::A));
+            ui.allocate_ui(egui::vec2(deck_w, avail.y), |ui| {
+                self.deck_panel(ui, DeckSide::A)
+            });
             self.crossfader(ui, avail.y);
-            ui.allocate_ui(egui::vec2(deck_w, avail.y), |ui| self.deck_panel(ui, DeckSide::B));
+            ui.allocate_ui(egui::vec2(deck_w, avail.y), |ui| {
+                self.deck_panel(ui, DeckSide::B)
+            });
         });
     }
 
@@ -729,7 +849,14 @@ impl GiockieTestApp {
                 let cf = &mut self.project.scenes[idx].crossfader;
                 let mut v = 255 - *cf;
                 ui.spacing_mut().slider_width = (height - 60.0).max(80.0);
-                if ui.add(egui::Slider::new(&mut v, 0..=255).vertical().show_value(false)).changed() {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut v, 0..=255)
+                            .vertical()
+                            .show_value(false),
+                    )
+                    .changed()
+                {
                     *cf = 255 - v;
                 }
                 ui.strong("B");
@@ -752,78 +879,99 @@ impl GiockieTestApp {
                 ui.set_min_size(ui.available_size());
                 // 親が横並び（horizontal_top）なので、Deck の中は縦に積む
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(DECK_GAP, DECK_GAP);
-                let scene = &mut self.project.scenes[idx];
+                    ui.spacing_mut().item_spacing = egui::vec2(DECK_GAP, DECK_GAP);
+                    let scene = &mut self.project.scenes[idx];
 
-                // ---- 「DECK A」バッジ ＋ track / block の数 ----
-                ui.horizontal(|ui| {
-                    let title = match side {
-                        DeckSide::A => "D E C K  A",
-                        DeckSide::B => "D E C K  B",
-                    };
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgb(28, 30, 38))
-                        .corner_radius(4.0)
-                        .inner_margin(egui::Margin::symmetric(6, 1))
+                    // ---- 「DECK A」バッジ ＋ track / block の数 ----
+                    ui.horizontal(|ui| {
+                        let title = match side {
+                            DeckSide::A => "D E C K  A",
+                            DeckSide::B => "D E C K  B",
+                        };
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgb(28, 30, 38))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(title)
+                                        .monospace()
+                                        .strong()
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(200, 215, 235)),
+                                );
+                            });
+                        ui.add_space(12.0);
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        stepper(
+                            ui,
+                            "track",
+                            &mut scene.visible_tracks,
+                            1,
+                            TRACKS_PER_DECK as u8,
+                        );
+                        ui.add_space(8.0);
+                        stepper(
+                            ui,
+                            "block",
+                            &mut scene.visible_slots,
+                            1,
+                            SLOTS_PER_TRACK as u8,
+                        );
+                    });
+
+                    let n_tracks = scene.visible_tracks as usize;
+                    let n_slots = scene.visible_slots as usize;
+                    egui::ScrollArea::both()
+                        .id_salt(("deck", side))
+                        .auto_shrink(false)
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(title)
-                                    .monospace()
-                                    .strong()
-                                    .size(11.0)
-                                    .color(egui::Color32::from_rgb(200, 215, 235)),
-                            );
-                        });
-                    ui.add_space(12.0);
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    stepper(ui, "track", &mut scene.visible_tracks, 1, TRACKS_PER_DECK as u8);
-                    ui.add_space(8.0);
-                    stepper(ui, "block", &mut scene.visible_slots, 1, SLOTS_PER_TRACK as u8);
-                });
-
-                let n_tracks = scene.visible_tracks as usize;
-                let n_slots = scene.visible_slots as usize;
-                egui::ScrollArea::both()
-                    .id_salt(("deck", side))
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        // ---- 見出し行：LIVE ｜ 1 2 3 … ----
-                        ui.horizontal(|ui| {
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(LIVE_SIZE.x + DECK_GAP + CARD_SIZE.x, COL_HEADER_H),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().text(
-                                rect.left_center() + egui::vec2(LIVE_SIZE.x / 2.0, 0.0),
-                                egui::Align2::CENTER_CENTER,
-                                "LIVE",
-                                egui::FontId::proportional(10.0),
-                                egui::Color32::from_gray(110),
-                            );
-                            for s in 0..n_slots {
+                            // ---- 見出し行：LIVE ｜ 1 2 3 … ----
+                            ui.horizontal(|ui| {
                                 let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(BLOCK_SIZE.x, COL_HEADER_H),
+                                    egui::vec2(LIVE_SIZE.x + DECK_GAP + CARD_SIZE.x, COL_HEADER_H),
                                     egui::Sense::hover(),
                                 );
-                                ui.painter().rect_filled(rect, 4.0, egui::Color32::from_rgb(36, 36, 40));
-                                ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(1.0, C_CARD_LINE), egui::StrokeKind::Inside);
                                 ui.painter().text(
-                                    rect.center(),
+                                    rect.left_center() + egui::vec2(LIVE_SIZE.x / 2.0, 0.0),
                                     egui::Align2::CENTER_CENTER,
-                                    (s + 1).to_string(),
-                                    egui::FontId::proportional(11.0),
-                                    egui::Color32::from_gray(150),
+                                    "LIVE",
+                                    egui::FontId::proportional(10.0),
+                                    egui::Color32::from_gray(110),
                                 );
-                            }
-                        });
+                                for s in 0..n_slots {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(BLOCK_SIZE.x, COL_HEADER_H),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        4.0,
+                                        egui::Color32::from_rgb(36, 36, 40),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        4.0,
+                                        egui::Stroke::new(1.0, C_CARD_LINE),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        (s + 1).to_string(),
+                                        egui::FontId::proportional(11.0),
+                                        egui::Color32::from_gray(150),
+                                    );
+                                }
+                            });
 
-                        // ---- トラック1が一番上 ----
-                        let mut rows = Vec::with_capacity(n_tracks);
-                        for t in 0..n_tracks {
-                            rows.push(self.track_row(ui, side, t, visible[t]));
-                        }
-                        self.track_reorder_drop(ui, side, &rows);
-                    });
+                            // ---- トラック1が一番上 ----
+                            let mut rows = Vec::with_capacity(n_tracks);
+                            for t in 0..n_tracks {
+                                rows.push(self.track_row(ui, side, t, visible[t]));
+                            }
+                            self.track_reorder_drop(ui, side, &rows);
+                        });
                 });
             });
     }
@@ -831,12 +979,19 @@ impl GiockieTestApp {
     // 六点をつかんで上下に動かした時の「落とし先」の表示と、離した時の並べ替え
     fn track_reorder_drop(&mut self, ui: &egui::Ui, side: DeckSide, rows: &[egui::Rect]) {
         let ctx = ui.ctx();
-        let Some(drag) = egui::DragAndDrop::payload::<TrackDrag>(ctx) else { return };
+        let Some(drag) = egui::DragAndDrop::payload::<TrackDrag>(ctx) else {
+            return;
+        };
         if drag.side != side || rows.is_empty() {
             return;
         }
-        let Some(pos) = ctx.pointer_latest_pos() else { return };
-        let area = rows.iter().fold(rows[0], |a, r| a.union(*r)).expand(DECK_GAP);
+        let Some(pos) = ctx.pointer_latest_pos() else {
+            return;
+        };
+        let area = rows
+            .iter()
+            .fold(rows[0], |a, r| a.union(*r))
+            .expand(DECK_GAP);
         if !area.x_range().contains(pos.x) {
             return;
         }
@@ -867,26 +1022,40 @@ impl GiockieTestApp {
                     r.move_track(side, from, to);
                 }
                 if self.ui_sel.selected_deck == side {
-                    self.ui_sel.selected_track = moved_index(self.ui_sel.selected_track as usize, from, to) as u8;
+                    self.ui_sel.selected_track =
+                        moved_index(self.ui_sel.selected_track as usize, from, to) as u8;
                 }
             }
         }
     }
 
     // 1トラック分の行を描く。戻り値は行の範囲（並べ替えの落とし先の計算に使う）
-    fn track_row(&mut self, ui: &mut egui::Ui, side: DeckSide, t: usize, visible: bool) -> egui::Rect {
+    fn track_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        side: DeckSide,
+        t: usize,
+        visible: bool,
+    ) -> egui::Rect {
         let idx = self.active_index();
         let n_slots = self.project.scenes[idx].visible_slots as usize;
-        let is_sel_track = self.ui_sel.selected_deck == side && self.ui_sel.selected_track as usize == t;
+        let is_sel_track =
+            self.ui_sel.selected_deck == side && self.ui_sel.selected_track as usize == t;
         let locked = self.project.scenes[idx].deck(side).tracks[t].locked;
         let dragging_me = egui::DragAndDrop::payload::<TrackDrag>(ui.ctx())
             .is_some_and(|d| d.side == side && d.from == t);
 
         // 先に素材名とサムネを集めておく（借用の都合）
-        let slot_info: Vec<(Option<AssetId>, String)> = self.project.scenes[idx].deck(side).tracks[t]
+        let slot_info: Vec<(Option<AssetId>, String)> = self.project.scenes[idx].deck(side).tracks
+            [t]
             .slots
             .iter()
-            .map(|s| (s.asset_id, s.asset_id.map(|id| self.asset_name(id)).unwrap_or_default()))
+            .map(|s| {
+                (
+                    s.asset_id,
+                    s.asset_id.map(|id| self.asset_name(id)).unwrap_or_default(),
+                )
+            })
             .collect();
         let active_slot = self.project.scenes[idx].deck(side).tracks[t].active_slot();
         let live_thumb = active_slot
@@ -904,17 +1073,36 @@ impl GiockieTestApp {
             }
 
             // ---- 左端：LIVE（今流れている素材）＋ 六点 ＋ トラック番号 ----
-            let sense = if locked { egui::Sense::hover() } else { egui::Sense::click() };
+            let sense = if locked {
+                egui::Sense::hover()
+            } else {
+                egui::Sense::click()
+            };
             let (rect, r) = ui.allocate_exact_size(LIVE_SIZE, sense);
             let painter = ui.painter();
             painter.rect_filled(rect, 5.0, egui::Color32::from_rgb(14, 14, 18));
             if let Some(tex) = &live_thumb {
                 paint_thumb_fit(ui, tex, rect.shrink(2.0));
             } else {
-                painter.text(rect.center() + egui::vec2(6.0, 0.0), egui::Align2::CENTER_CENTER, "-", egui::FontId::proportional(14.0), egui::Color32::from_gray(90));
+                painter.text(
+                    rect.center() + egui::vec2(6.0, 0.0),
+                    egui::Align2::CENTER_CENTER,
+                    "-",
+                    egui::FontId::proportional(14.0),
+                    egui::Color32::from_gray(90),
+                );
             }
-            let border = if is_sel_track { C_SELECT } else { egui::Color32::from_gray(60) };
-            painter.rect_stroke(rect, 5.0, egui::Stroke::new(if is_sel_track { 2.0 } else { 1.5 }, border), egui::StrokeKind::Inside);
+            let border = if is_sel_track {
+                C_SELECT
+            } else {
+                egui::Color32::from_gray(60)
+            };
+            painter.rect_stroke(
+                rect,
+                5.0,
+                egui::Stroke::new(if is_sel_track { 2.0 } else { 1.5 }, border),
+                egui::StrokeKind::Inside,
+            );
             painter.text(
                 rect.left_bottom() + egui::vec2(4.0, -6.0),
                 egui::Align2::LEFT_CENTER,
@@ -927,9 +1115,20 @@ impl GiockieTestApp {
             }
 
             // 六点：つかんで上下に動かすとトラックの順番（＝合成の順番）が変わる
-            let grip_rect = egui::Rect::from_min_size(rect.left_top() + egui::vec2(1.0, 1.0), egui::vec2(14.0, 16.0));
-            let grip_sense = if locked { egui::Sense::hover() } else { egui::Sense::drag() };
-            let grip = ui.interact(grip_rect, ui.scope_id().with(("track_grip", side, t)), grip_sense);
+            let grip_rect = egui::Rect::from_min_size(
+                rect.left_top() + egui::vec2(1.0, 1.0),
+                egui::vec2(14.0, 16.0),
+            );
+            let grip_sense = if locked {
+                egui::Sense::hover()
+            } else {
+                egui::Sense::drag()
+            };
+            let grip = ui.interact(
+                grip_rect,
+                ui.scope_id().with(("track_grip", side, t)),
+                grip_sense,
+            );
             if !locked {
                 if grip.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -945,7 +1144,10 @@ impl GiockieTestApp {
             ui.allocate_ui_with_layout(CARD_SIZE, egui::Layout::top_down(egui::Align::Min), |ui| {
                 egui::Frame::new()
                     .fill(C_CARD_BG)
-                    .stroke(egui::Stroke::new(1.0, if is_sel_track { C_SELECT } else { C_CARD_LINE }))
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        if is_sel_track { C_SELECT } else { C_CARD_LINE },
+                    ))
                     .corner_radius(6.0)
                     .inner_margin(CARD_PAD)
                     .show(ui, |ui| {
@@ -972,22 +1174,34 @@ impl GiockieTestApp {
                                     select_track = true;
                                 }
                             });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.add_enabled_ui(!locked, |ui| {
-                                    if hold_button(ui, "C", BTN) {
-                                        track.clear_slots();
-                                    }
-                                    if square_button(ui, "■", BTN, false, C_BTN).on_hover_text("選択解除（再生するブロックなし）").clicked() {
-                                        track.deselect_slot();
-                                    }
-                                    if square_button(ui, "M", BTN, track.mute, C_MUTE).on_hover_text("Mute").clicked() {
-                                        track.mute = !track.mute;
-                                    }
-                                    if square_button(ui, "S", BTN, track.solo, C_SOLO).on_hover_text("Solo").clicked() {
-                                        track.solo = !track.solo;
-                                    }
-                                });
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_enabled_ui(!locked, |ui| {
+                                        if hold_button(ui, "C", BTN) {
+                                            track.clear_slots();
+                                        }
+                                        if square_button(ui, "■", BTN, false, C_BTN)
+                                            .on_hover_text("選択解除（再生するブロックなし）")
+                                            .clicked()
+                                        {
+                                            track.deselect_slot();
+                                        }
+                                        if square_button(ui, "M", BTN, track.mute, C_MUTE)
+                                            .on_hover_text("Mute")
+                                            .clicked()
+                                        {
+                                            track.mute = !track.mute;
+                                        }
+                                        if square_button(ui, "S", BTN, track.solo, C_SOLO)
+                                            .on_hover_text("Solo")
+                                            .clicked()
+                                        {
+                                            track.solo = !track.solo;
+                                        }
+                                    });
+                                },
+                            );
                         });
 
                         // 2段目：Opacity
@@ -999,39 +1213,59 @@ impl GiockieTestApp {
                         ui.horizontal(|ui| {
                             ui.set_height(BTN);
                             ui.add_enabled_ui(!locked, |ui| {
-                                ui.style_mut().override_font_id = Some(egui::FontId::proportional(10.0));
+                                ui.style_mut().override_font_id =
+                                    Some(egui::FontId::proportional(10.0));
                                 egui::ComboBox::from_id_salt(("blend", side, t))
                                     .width(CARD_SIZE.x - CARD_PAD * 2.0 - BTN - 8.0)
                                     .height(240.0)
                                     .selected_text(blend_name(track.blend_mode))
                                     .show_ui(ui, |ui| {
                                         for b in ALL_BLENDS {
-                                            ui.selectable_value(&mut track.blend_mode, b, blend_name(b));
+                                            ui.selectable_value(
+                                                &mut track.blend_mode,
+                                                b,
+                                                blend_name(b),
+                                            );
                                         }
                                     });
                             });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                // 鍵だけはロック中でも押せる
-                                let r = square_button(ui, "", BTN, track.locked, C_SOLO);
-                                paint_lock_icon(ui.painter(), r.rect.center(), track.locked);
-                                let r = r.on_hover_text(if track.locked { "ロック中（押すと解除）" } else { "ロックする" });
-                                if r.clicked() {
-                                    track.locked = !track.locked;
-                                }
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    // 鍵だけはロック中でも押せる
+                                    let r = square_button(ui, "", BTN, track.locked, C_SOLO);
+                                    paint_lock_icon(ui.painter(), r.rect.center(), track.locked);
+                                    let r = r.on_hover_text(if track.locked {
+                                        "ロック中（押すと解除）"
+                                    } else {
+                                        "ロックする"
+                                    });
+                                    if r.clicked() {
+                                        track.locked = !track.locked;
+                                    }
+                                },
+                            );
                         });
                     });
             });
 
             // ---- 右：ブロック（ロック中は押せない・落とせない） ----
             for (s, (asset, name)) in slot_info.iter().enumerate().take(n_slots) {
-                let sense = if locked { egui::Sense::hover() } else { egui::Sense::click() };
+                let sense = if locked {
+                    egui::Sense::hover()
+                } else {
+                    egui::Sense::click()
+                };
                 let (rect, r) = ui.allocate_exact_size(BLOCK_SIZE, sense);
                 let is_active = active_slot == Some(s);
                 let is_sel = is_sel_track && self.ui_sel.selected_slot as usize == s;
                 let hovering_drop = !locked && r.dnd_hover_payload::<AssetId>().is_some();
 
-                let bg = if hovering_drop { egui::Color32::from_rgb(30, 55, 90) } else { C_BLOCK_BG };
+                let bg = if hovering_drop {
+                    egui::Color32::from_rgb(30, 55, 90)
+                } else {
+                    C_BLOCK_BG
+                };
                 let painter = ui.painter();
                 painter.rect_filled(rect, 5.0, bg);
                 if let Some(tex) = asset.and_then(|id| self.thumbnails.get(&id)) {
@@ -1050,7 +1284,12 @@ impl GiockieTestApp {
                 };
                 painter.rect_stroke(rect, 5.0, line, egui::StrokeKind::Inside);
                 if is_active && is_sel {
-                    painter.rect_stroke(rect, 5.0, egui::Stroke::new(1.5, C_SELECT), egui::StrokeKind::Outside);
+                    painter.rect_stroke(
+                        rect,
+                        5.0,
+                        egui::Stroke::new(1.5, C_SELECT),
+                        egui::StrokeKind::Outside,
+                    );
                 }
 
                 if locked {
@@ -1059,8 +1298,14 @@ impl GiockieTestApp {
 
                 // 右上の開放ボタン
                 if asset.is_some() {
-                    let x_rect = egui::Rect::from_min_size(rect.right_top() + egui::vec2(-18.0, 2.0), egui::vec2(16.0, 16.0));
-                    if ui.put(x_rect, egui::Button::new("×").small().frame(false)).clicked() {
+                    let x_rect = egui::Rect::from_min_size(
+                        rect.right_top() + egui::vec2(-18.0, 2.0),
+                        egui::vec2(16.0, 16.0),
+                    );
+                    if ui
+                        .put(x_rect, egui::Button::new("×").small().frame(false))
+                        .clicked()
+                    {
                         set_asset = Some((s, None));
                     }
                 }
@@ -1097,7 +1342,11 @@ impl GiockieTestApp {
 
     fn palette(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for (kind, label) in [(AssetKind::Hap, "Vid"), (AssetKind::Pic, "Pic"), (AssetKind::Spout, "Spout")] {
+            for (kind, label) in [
+                (AssetKind::Hap, "Vid"),
+                (AssetKind::Pic, "Pic"),
+                (AssetKind::Spout, "Spout"),
+            ] {
                 ui.selectable_value(&mut self.ui_sel.palette_tab, kind, label);
             }
         });
@@ -1109,7 +1358,10 @@ impl GiockieTestApp {
                 ScreenMode::Normal => "Go Node",
                 ScreenMode::Node => "Back",
             };
-            if ui.add_sized([ui.available_width(), 28.0], egui::Button::new(label)).clicked() {
+            if ui
+                .add_sized([ui.available_width(), 28.0], egui::Button::new(label))
+                .clicked()
+            {
                 self.ui_sel.screen = match self.ui_sel.screen {
                     ScreenMode::Normal => ScreenMode::Node,
                     ScreenMode::Node => ScreenMode::Normal,
@@ -1166,10 +1418,20 @@ impl GiockieTestApp {
 
     // OS からファイルが D&D された時（とりあえずどこに落としても素材パレットへ）
     fn handle_file_drop(&mut self, ctx: &egui::Context) {
-        let file_name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let file_name = |p: &std::path::Path| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
 
         // 落とされたファイルは別スレッドで取り込み開始（HAP 変換中も UI は止まらない）
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
         for path in dropped {
             let name = file_name(&path);
             let Some(kind) = crate::project::asset_kind_of(&path) else {
@@ -1182,7 +1444,12 @@ impl GiockieTestApp {
             };
             let job = self.next_import_job;
             self.next_import_job += 1;
-            crate::project::start_import(job, path, self.workspace_dir.clone(), self.import_tx.clone());
+            crate::project::start_import(
+                job,
+                path,
+                self.workspace_dir.clone(),
+                self.import_tx.clone(),
+            );
             self.importing.push(PendingImport { job, name, kind });
             self.ui_sel.palette_tab = kind; // Converting の四角が見えるようにそのタブを開く
         }
@@ -1193,24 +1460,121 @@ impl GiockieTestApp {
             let name = file_name(&done.src);
             match done.result {
                 Ok((mut asset, thumb, warning)) => {
-                    asset.id = AssetId(self.project.assets.iter().map(|a| a.id.0).max().unwrap_or(0) + 1);
+                    asset.id = AssetId(
+                        self.project
+                            .assets
+                            .iter()
+                            .map(|a| a.id.0)
+                            .max()
+                            .unwrap_or(0)
+                            + 1,
+                    );
                     if let Some(frame) = thumb {
-                        let img = egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
-                        let tex = ctx.load_texture(format!("asset_{}", asset.id.0), img, egui::TextureOptions::LINEAR);
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [frame.width, frame.height],
+                            &frame.rgba,
+                        );
+                        let tex = ctx.load_texture(
+                            format!("asset_{}", asset.id.0),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        );
                         self.thumbnails.insert(asset.id, tex);
                     }
                     if let Some(w) = warning {
                         self.unconverted.insert(asset.id);
-                        self.notices.push(Notice { title: format!("HAP 変換に失敗: {name}"), body: w, is_error: false });
+                        self.notices.push(Notice {
+                            title: format!("HAP 変換に失敗: {name}"),
+                            body: w,
+                            is_error: false,
+                        });
                     }
                     self.project.assets.push(asset);
                     self.status_text = format!("取り込み完了: {name}");
                 }
-                Err(e) => self.notices.push(Notice { title: format!("取り込めませんでした: {name}"), body: e, is_error: true }),
+                Err(e) => self.notices.push(Notice {
+                    title: format!("取り込めませんでした: {name}"),
+                    body: e,
+                    is_error: true,
+                }),
             }
         }
         if !self.importing.is_empty() {
             self.status_text = format!("取り込み中…（残り {} 件）", self.importing.len());
+        }
+    }
+
+    fn save_project_dialog(&mut self) {
+        let Some(save_path) = rfd::FileDialog::new()
+            .add_filter("Giockie Project", &["giockie", "zip"])
+            .set_file_name("project.giockie")
+            .save_file()
+        else {
+            return;
+        };
+
+        match crate::project::save_zip(&self.project, &self.workspace_dir, &save_path) {
+            Ok(()) => {
+                self.status_text = format!("保存完了: {}", save_path.display());
+            }
+            Err(e) => {
+                self.notices.push(Notice {
+                    title: "プロジェクトの保存に失敗しました".to_owned(),
+                    body: e,
+                    is_error: true,
+                });
+            }
+        }
+    }
+
+    fn open_project_dialog(&mut self, ctx: &egui::Context) {
+        let Some(zip_path) = rfd::FileDialog::new()
+            .add_filter("Giockie Project", &["giockie", "zip"])
+            .pick_file()
+        else {
+            return;
+        };
+
+        match crate::project::load_zip(&zip_path, &self.workspace_dir) {
+            Ok(loaded) => {
+                // 現在の再生状態・Standby・キャッシュをリセットして新プロジェクトに差し替え
+                self.standby = None;
+                self.standby_rx = None;
+                self.standby_play = None;
+                self.play = PlayManager::new();
+                self.thumbnails.clear();
+                self.unconverted.clear();
+                self.project = loaded;
+                self.status_text = format!("読み込み完了: {}", zip_path.display());
+            }
+            Err(e) => {
+                self.notices.push(Notice {
+                    title: "プロジェクトの読み込みに失敗しました".to_owned(),
+                    body: e,
+                    is_error: true,
+                });
+            }
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // いずれかのUIウィジェット（入力欄など）にキーボードフォーカスがある間はショートカットを奪わない
+        if ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+
+        let save_sc = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+        let open_sc = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
+
+        let (do_save, do_open) =
+            ctx.input_mut(|i| (i.consume_shortcut(&save_sc), i.consume_shortcut(&open_sc)));
+
+        // 変換中（Converting）がある間は保存をスキップ
+        if do_save && self.importing.is_empty() {
+            self.save_project_dialog();
+        }
+        if do_open {
+            self.open_project_dialog(ctx);
         }
     }
 
@@ -1224,7 +1588,10 @@ impl GiockieTestApp {
                 ("⚠", egui::Color32::from_rgb(235, 180, 60))
             };
             egui::Area::new(egui::Id::unique(("notice", i)))
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -30.0 - i as f32 * 96.0))
+                .anchor(
+                    egui::Align2::RIGHT_BOTTOM,
+                    egui::vec2(-12.0, -30.0 - i as f32 * 96.0),
+                )
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style())
@@ -1233,7 +1600,10 @@ impl GiockieTestApp {
                             ui.set_width(320.0);
                             ui.horizontal(|ui| {
                                 ui.colored_label(color, egui::RichText::new(icon).strong());
-                                ui.add(egui::Label::new(egui::RichText::new(&n.title).strong()).truncate());
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(&n.title).strong())
+                                        .truncate(),
+                                );
                             });
                             ui.add(egui::Label::new(egui::RichText::new(&n.body).small()).wrap());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
@@ -1263,8 +1633,16 @@ impl GiockieTestApp {
             .default_size([420.0, 320.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Environment, "環境設定");
-                    ui.selectable_value(&mut self.settings_tab, SettingsTab::MasterEffects, "マスターエフェクト");
+                    ui.selectable_value(
+                        &mut self.settings_tab,
+                        SettingsTab::Environment,
+                        "環境設定",
+                    );
+                    ui.selectable_value(
+                        &mut self.settings_tab,
+                        SettingsTab::MasterEffects,
+                        "マスターエフェクト",
+                    );
                 });
                 ui.separator();
                 match self.settings_tab {
@@ -1278,51 +1656,60 @@ impl GiockieTestApp {
     fn settings_environment(&mut self, ui: &mut egui::Ui) {
         ui.weak("PC ごとの設定（プロジェクトには入りません）。※ まだファイルに保存されません");
         ui.add_space(4.0);
-        egui::Grid::new("env_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            let s = &mut self.settings;
-            ui.label("出力解像度");
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("output_res")
-                    .selected_text(format!("{}×{}", s.output_width, s.output_height))
-                    .show_ui(ui, |ui| {
-                        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
-                            if ui.selectable_label(s.output_width == w && s.output_height == h, format!("{w}×{h}")).clicked() {
-                                s.output_width = w;
-                                s.output_height = h;
-                            }
-                        }
-                    });
-                ui.add(egui::DragValue::new(&mut s.output_width).range(16..=7680));
-                ui.label("×");
-                ui.add(egui::DragValue::new(&mut s.output_height).range(16..=4320));
-            });
-            ui.end_row();
-
-            ui.label("Mute の動作");
-            ui.add_enabled_ui(false, |ui| {
+        egui::Grid::new("env_settings")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                let s = &mut self.settings;
+                ui.label("出力解像度");
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut s.mute_mode, MuteMode::StopPlayback, "再生を止める");
-                    ui.radio_value(&mut s.mute_mode, MuteMode::HideOnly, "描画しないだけ");
+                    egui::ComboBox::from_id_salt("output_res")
+                        .selected_text(format!("{}×{}", s.output_width, s.output_height))
+                        .show_ui(ui, |ui| {
+                            for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+                                if ui
+                                    .selectable_label(
+                                        s.output_width == w && s.output_height == h,
+                                        format!("{w}×{h}"),
+                                    )
+                                    .clicked()
+                                {
+                                    s.output_width = w;
+                                    s.output_height = h;
+                                }
+                            }
+                        });
+                    ui.add(egui::DragValue::new(&mut s.output_width).range(16..=7680));
+                    ui.label("×");
+                    ui.add(egui::DragValue::new(&mut s.output_height).range(16..=4320));
                 });
-            })
-            .response
-            .on_disabled_hover_text("まだ動作に反映していません（今は「再生を止める」）");
-            ui.end_row();
+                ui.end_row();
 
-            ui.label("エフェクトのプリセット");
-            ui.vertical(|ui| {
-                for p in &s.effect_presets {
-                    let fx_name = p.effect.def().name;
-                    if p.name == fx_name {
-                        ui.label(p.name.as_str());
-                    } else {
-                        ui.label(format!("{}（{fx_name}）", p.name));
+                ui.label("Mute の動作");
+                ui.add_enabled_ui(false, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut s.mute_mode, MuteMode::StopPlayback, "再生を止める");
+                        ui.radio_value(&mut s.mute_mode, MuteMode::HideOnly, "描画しないだけ");
+                    });
+                })
+                .response
+                .on_disabled_hover_text("まだ動作に反映していません（今は「再生を止める」）");
+                ui.end_row();
+
+                ui.label("エフェクトのプリセット");
+                ui.vertical(|ui| {
+                    for p in &s.effect_presets {
+                        let fx_name = p.effect.def().name;
+                        if p.name == fx_name {
+                            ui.label(p.name.as_str());
+                        } else {
+                            ui.label(format!("{}（{fx_name}）", p.name));
+                        }
                     }
-                }
-                ui.weak("編集はトラックエフェクト（第2段階）から");
+                    ui.weak("編集はトラックエフェクト（第2段階）から");
+                });
+                ui.end_row();
             });
-            ui.end_row();
-        });
     }
 
     fn settings_master_effects(&mut self, ui: &mut egui::Ui) {
@@ -1331,32 +1718,47 @@ impl GiockieTestApp {
         let list = &mut self.project.master_effects;
         let n = list.len();
         let mut action: Option<(usize, i32)> = None; // (番号, -1 上へ / +1 下へ / 0 削除)
-        egui::Grid::new("master_fx_list").num_columns(4).striped(true).show(ui, |ui| {
-            for (i, fx) in list.iter().enumerate() {
-                ui.label(format!("{}", i + 1));
-                ui.label(fx.name.as_str());
-                let knob = match fx.knob_mode {
-                    MasterKnob::Mix => "ノブ = MIX".to_owned(),
-                    MasterKnob::Param(p) => {
-                        let label = fx.effect.def().params.get(p).map(|d| d.label).unwrap_or("?");
-                        format!("ノブ = {label}")
-                    }
-                };
-                ui.weak(knob);
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(i > 0, egui::Button::new("↑").small()).clicked() {
-                        action = Some((i, -1));
-                    }
-                    if ui.add_enabled(i + 1 < n, egui::Button::new("↓").small()).clicked() {
-                        action = Some((i, 1));
-                    }
-                    if ui.small_button("×").clicked() {
-                        action = Some((i, 0));
-                    }
-                });
-                ui.end_row();
-            }
-        });
+        egui::Grid::new("master_fx_list")
+            .num_columns(4)
+            .striped(true)
+            .show(ui, |ui| {
+                for (i, fx) in list.iter().enumerate() {
+                    ui.label(format!("{}", i + 1));
+                    ui.label(fx.name.as_str());
+                    let knob = match fx.knob_mode {
+                        MasterKnob::Mix => "ノブ = MIX".to_owned(),
+                        MasterKnob::Param(p) => {
+                            let label = fx
+                                .effect
+                                .def()
+                                .params
+                                .get(p)
+                                .map(|d| d.label)
+                                .unwrap_or("?");
+                            format!("ノブ = {label}")
+                        }
+                    };
+                    ui.weak(knob);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(i > 0, egui::Button::new("↑").small())
+                            .clicked()
+                        {
+                            action = Some((i, -1));
+                        }
+                        if ui
+                            .add_enabled(i + 1 < n, egui::Button::new("↓").small())
+                            .clicked()
+                        {
+                            action = Some((i, 1));
+                        }
+                        if ui.small_button("×").clicked() {
+                            action = Some((i, 0));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
         match action {
             Some((i, 0)) => {
                 list.remove(i);
@@ -1375,7 +1777,9 @@ impl GiockieTestApp {
                 .show_ui(ui, |ui| {
                     for p in &self.settings.effect_presets {
                         if ui.selectable_label(false, p.name.as_str()).clicked() {
-                            self.project.master_effects.push(MasterEffect::from_preset(p));
+                            self.project
+                                .master_effects
+                                .push(MasterEffect::from_preset(p));
                         }
                     }
                 });
@@ -1386,7 +1790,8 @@ impl GiockieTestApp {
     fn update_video(&mut self, ctx: &egui::Context) {
         let idx = self.active_index();
         let scene = &self.project.scenes[idx];
-        self.play.sync_scene(scene, &self.project.assets, &self.workspace_dir);
+        self.play
+            .sync_scene(scene, &self.project.assets, &self.workspace_dir);
         let frames = self.play.collect_frames();
 
         let Some(renderer) = &mut self.renderer else {
@@ -1410,7 +1815,11 @@ impl GiockieTestApp {
         let mut app = Self::default();
         match &cc.wgpu_render_state {
             Some(state) => {
-                app.renderer = Some(VjRenderer::new(state, app.settings.output_width, app.settings.output_height));
+                app.renderer = Some(VjRenderer::new(
+                    state,
+                    app.settings.output_width,
+                    app.settings.output_height,
+                ));
             }
             None => app.status_text = "wgpu が使えないため映像を合成できません".to_owned(),
         }
@@ -1427,6 +1836,7 @@ impl eframe::App for GiockieTestApp {
         self.beat = self.clock.update(self.project.bpm, dt);
         self.poll_standby();
         self.handle_file_drop(&ctx);
+        self.handle_shortcuts(&ctx);
         self.show_notices(&ctx);
         self.settings_window(&ctx);
         self.update_video(&ctx);
