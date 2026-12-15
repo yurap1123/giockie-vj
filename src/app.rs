@@ -9,7 +9,7 @@
 
 use crate::clock::{BeatClock, ClockEngine};
 use crate::player::{PlayManager, StandbyResult, start_standby_preload};
-use crate::render::RenderOutputs;
+use crate::render::{RenderInput, RenderOutputs, VjRenderer};
 use crate::types::*;
 use eframe::egui;
 use std::collections::HashMap;
@@ -61,7 +61,8 @@ pub struct GiockieTestApp {
     pub beat: BeatClock,
     pub play: PlayManager,                  // Active シーンのプレイヤー群
     pub standby_play: Option<PlayManager>,  // Standby で先読み済みのプレイヤー群（S 点灯中だけ Some）
-    pub preview: HashMap<DeckSide, egui::TextureHandle>, // Step 0 の仮表示（Step 1 で VjRenderer に置き換え）
+    pub settings: AppSettings, // 環境設定（TODO: settings.json から読む。今は初期値）
+    pub renderer: Option<VjRenderer>, // GPU 合成（wgpu が使えないときは None で、出力は空）
     pub outputs: RenderOutputs,
     pub status_text: String,
     // D&D の取り込み（別スレッド）の結果受け取り口と、処理中の件数
@@ -118,7 +119,8 @@ impl Default for GiockieTestApp {
             beat: BeatClock::default(),
             play: PlayManager::new(),
             standby_play: None,
-            preview: HashMap::new(),
+            settings: AppSettings::default(),
+            renderer: None,
             outputs: RenderOutputs::default(),
             status_text: ffmpeg_status,
         }
@@ -434,7 +436,7 @@ impl GiockieTestApp {
                 .show(ui, |ui| {
                     for fx in &mut self.project.master_effects {
                         ui.horizontal(|ui| {
-                            ui.add_sized([90.0, 18.0], egui::Label::new(fx.kind.def().name));
+                            ui.add_sized([90.0, 18.0], egui::Label::new(fx.name.as_str()));
                             ui.add(egui::Slider::new(&mut fx.knob, 0..=255));
                         });
                     }
@@ -831,6 +833,9 @@ impl GiockieTestApp {
                 let idx = self.active_index();
                 self.project.move_track(idx, side, from, to);
                 self.play.move_track(side, from, to);
+                if let Some(r) = &mut self.renderer {
+                    r.move_track(side, from, to);
+                }
                 if self.ui_sel.selected_deck == side {
                     self.ui_sel.selected_track = moved_index(self.ui_sel.selected_track as usize, from, to) as u8;
                 }
@@ -1214,44 +1219,39 @@ impl GiockieTestApp {
         }
     }
 
-    // 映像の毎フレーム処理：再生するトラックを合わせる → 最新フレームを回収 → 表示
-    //
-    // Step 0 の仮表示：各 Deck の「一番上に見えているトラック」1枚だけを A/B 出力に出し、
-    // Main はクロスフェーダーが寄っている側を出す（合成はしない）
-    // TODO(映像 Step 1〜): ここを VjRenderer::render_frame(...) に置き換える
+    // 映像の毎フレーム処理：再生するトラックを合わせる → 最新フレームを回収 → GPU で合成（render.rs）
     fn update_video(&mut self, ctx: &egui::Context) {
         let idx = self.active_index();
         let scene = &self.project.scenes[idx];
         self.play.sync_scene(scene, &self.project.assets, &self.workspace_dir);
-        let mut frames = self.play.collect_frames();
+        let frames = self.play.collect_frames();
 
-        for side in [DeckSide::A, DeckSide::B] {
-            // トラック1が一番上なので、番号の小さい順に「再生中の素材があるトラック」を探す
-            let top = (0..scene.visible_tracks as usize).find(|&t| {
-                let track = &scene.deck(side).tracks[t];
-                scene.is_track_visible(side, t)
-                    && track.active_slot().and_then(|s| track.slots[s].asset_id).is_some()
-            });
-            let Some(t) = top else {
-                self.preview.remove(&side);
-                continue;
-            };
-            let Some(frame) = frames.remove(&(side, t)) else { continue }; // 新しいフレームが無ければ前の絵のまま
-            let img = egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
-            match self.preview.get_mut(&side) {
-                Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
-                None => {
-                    let tex = ctx.load_texture(format!("preview_{side:?}"), img, egui::TextureOptions::LINEAR);
-                    self.preview.insert(side, tex);
-                }
+        let Some(renderer) = &mut self.renderer else {
+            self.outputs = RenderOutputs::default();
+            return;
+        };
+        renderer.set_output_size(self.settings.output_width, self.settings.output_height);
+        let input = RenderInput {
+            scene,
+            master_effects: &self.project.master_effects,
+            master_opacity: self.project.master_opacity,
+            time_sec: ctx.input(|i| i.time) as f32,
+        };
+        self.outputs = renderer.render_frame(&input, frames);
+    }
+}
+
+impl GiockieTestApp {
+    // 起動時に1回だけ呼ぶ。wgpu が使えれば GPU 合成を用意する
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut app = Self::default();
+        match &cc.wgpu_render_state {
+            Some(state) => {
+                app.renderer = Some(VjRenderer::new(state, app.settings.output_width, app.settings.output_height));
             }
+            None => app.status_text = "wgpu が使えないため映像を合成できません".to_owned(),
         }
-
-        let a = self.preview.get(&DeckSide::A).map(|t| t.id());
-        let b = self.preview.get(&DeckSide::B).map(|t| t.id());
-        self.outputs.a_out = a;
-        self.outputs.b_out = b;
-        self.outputs.main = if scene.crossfader < 128 { a.or(b) } else { b.or(a) };
+        app
     }
 }
 

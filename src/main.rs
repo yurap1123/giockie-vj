@@ -1,5 +1,6 @@
 mod app; // ← src/app.rs を読み込む宣言（C++の #include に相当）
 mod clock; // BPM・tap・LFO
+mod gpu; // GPU の部品（BlendPass 2→1 / EffectPass 1→1）
 mod player; //playerをインクルード
 mod project; // 保存・ファイル管理
 mod render; // GPU 合成
@@ -20,7 +21,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             app::setup_japanese_font(&cc.egui_ctx); // 日本語フォントを読み込む
-            Ok(Box::new(GiockieTestApp::default()))
+            Ok(Box::new(GiockieTestApp::new(cc))) // GPU 合成（VjRenderer）もここで用意する
         }),
     )
 }

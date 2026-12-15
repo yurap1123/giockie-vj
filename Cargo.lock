@@ -839,6 +839,7 @@ dependencies = [
  "egui-snarl",
  "ffmpeg-sidecar",
  "midir",
+ "pollster",
  "prodjlink-rs",
  "rfd",
  "serde",

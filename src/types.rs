@@ -145,8 +145,8 @@ pub enum ModTarget {
         deck: DeckSide,
         track: u8,
         slot: u8,
-        knob: u8,
-    }, // トラックエフェクトのノブ（第2段階・複数ノブ）
+        knob: u8, // パラメーターの番号（TrackEffect.params の何番目か）。params.len() と同じ番号なら MIX
+    }, // トラックエフェクトのパラメーター（第2段階・複数パラメーター）
     LfoHz(LfoId), // 別の LFO の Hz の値
 }
 
@@ -257,23 +257,30 @@ pub struct LfoData {
 // エフェクト（ここに足すだけで増やせる）
 // ============================================================
 //
+// 3段構え
+//   エフェクト本体（EffectDef）… パラメーターを複数持つ。コードに書く（EFFECT_DEFS）
+//   プリセット（EffectPreset）  … エフェクト本体＋パラメーターの値＋MIX に名前を付けたもの。
+//                                 環境設定（PCごと、AppData の settings.json）に保存。
+//                                 トラックエフェクトに呼び出せる。最初から BUILTIN_PRESETS の8種が入っている
+//   マスターエフェクト（MasterEffect）… 設定画面でプリセットから作る。1ノブで次のどちらかを動かす
+//       MasterKnob::Mix      … 原画とエフェクト後の混ぜ具合（グリッチなど）
+//       MasterKnob::Param(i) … MIX 100% で、パラメーター i だけを min〜max で動かす（画面分割など）
+//     プロジェクトにはプリセットの中身を写して保存する（別の PC で開いても同じ絵になるように）
+//
+// MIX（原画とエフェクト後の混ぜ具合）はどのエフェクトにも共通で GPU 側（gpu.rs の EffectPass）がやる。
+// WGSL 側は「MIX 100% のときの絵」だけを書けばよい。
+//
 // エフェクトを追加する手順
-//   1. 〜EffectKind に1行足す
-//   2. 〜_EFFECT_DEFS に1行足す（名前・ノブ・シェーダー）
-//   3. shaders/ に WGSL を1つ置く
-// 設定画面やエフェクトパネルは 〜_EFFECT_DEFS を読んで一覧を作るので、
-// UI 側のコードは触らなくてよい
+//   1. EffectKind に1行足す
+//   2. EFFECT_DEFS に1つ足す（名前・パラメーター・WGSL）
+//   3. shaders/ に WGSL を1つ置く（include_str! で exe に埋め込まれる。直したらビルドし直し）
+//   4. 最初から入れておくプリセットがあれば BUILTIN_PRESETS に足す
+// 設定画面やエフェクトパネルは 〜_DEFS / プリセット一覧を読んで作るので、UI 側のコードは触らなくてよい
 
-// ---------- マスターエフェクト（常に1ノブ） ----------
+// ---------- エフェクト本体 ----------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MasterEffect {
-    pub kind: MasterEffectKind, // このスロットがどのエフェクターか
-    pub knob: u8,               // ノブの値 0〜255
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MasterEffectKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EffectKind {
     Monochrome,
     Outline,
     RgbShift,
@@ -284,100 +291,302 @@ pub enum MasterEffectKind {
     RadialBlur,
 }
 
-pub struct MasterEffectDef {
-    pub kind: MasterEffectKind,
-    pub name: &'static str,   // 表示名
-    pub shader: &'static str, // shaders/ 内の WGSL ファイル名
+// パラメーター1つの定義
+pub struct EffectParamDef {
+    pub id: &'static str,    // WGSL で使う名前（英数字と _。WGSL では p_<id>() で読める）
+    pub label: &'static str, // 表示名
+    pub min: f32,
+    pub max: f32,
+    pub default: f32,
+    pub integer: bool, // true なら整数として扱う（分割数など。表示とノブの刻み用）
 }
 
-pub const MASTER_EFFECT_DEFS: &[MasterEffectDef] = &[
-    MasterEffectDef {
-        kind: MasterEffectKind::Monochrome,
+// 1つのエフェクトが持てるパラメーターの数の上限（GPU に渡す箱の大きさ）
+pub const MAX_EFFECT_PARAMS: usize = 8;
+
+pub struct EffectDef {
+    pub kind: EffectKind,
+    pub name: &'static str,
+    pub params: &'static [EffectParamDef], // MAX_EFFECT_PARAMS 個まで
+    // WGSL の中身（shaders/ のファイルを include_str! で exe に埋め込む）
+    // 中身は `fn effect(uv: vec2f) -> vec4f` だけ。書き方は shaders/ の既存ファイルと gpu.rs の EffectPass を参照
+    pub wgsl: &'static str,
+}
+
+const fn param(id: &'static str, label: &'static str, min: f32, max: f32, default: f32) -> EffectParamDef {
+    EffectParamDef { id, label, min, max, default, integer: false }
+}
+
+const fn param_int(id: &'static str, label: &'static str, min: f32, max: f32, default: f32) -> EffectParamDef {
+    EffectParamDef { id, label, min, max, default, integer: true }
+}
+
+pub const EFFECT_DEFS: &[EffectDef] = &[
+    EffectDef {
+        kind: EffectKind::Monochrome,
         name: "モノクロ",
-        shader: "monochrome.wgsl",
+        params: &[param("contrast", "コントラスト", 0.5, 2.0, 1.3)],
+        wgsl: include_str!("../shaders/monochrome.wgsl"),
     },
-    MasterEffectDef {
-        kind: MasterEffectKind::Outline,
+    EffectDef {
+        kind: EffectKind::Outline,
         name: "輪郭抽出",
-        shader: "outline.wgsl",
+        params: &[
+            param("width", "線の太さ(px)", 0.5, 4.0, 1.0),
+            param("strength", "線の強さ", 1.0, 10.0, 4.0),
+            param("background", "背景の黒さ", 0.0, 1.0, 1.0),
+        ],
+        wgsl: include_str!("../shaders/outline.wgsl"),
     },
-    MasterEffectDef {
-        kind: MasterEffectKind::RgbShift,
+    EffectDef {
+        kind: EffectKind::RgbShift,
         name: "色ズレ",
-        shader: "rgb_shift.wgsl",
+        params: &[
+            param("amount", "ズレ幅", 0.0, 0.05, 0.03),
+            param("angle", "向き(度)", 0.0, 360.0, 0.0),
+        ],
+        wgsl: include_str!("../shaders/rgb_shift.wgsl"),
     },
-    MasterEffectDef {
-        kind: MasterEffectKind::Pixelate,
+    EffectDef {
+        kind: EffectKind::Pixelate,
         name: "モザイク",
-        shader: "pixelate.wgsl",
+        params: &[param("cell", "マスの大きさ(px)", 1.0, 64.0, 16.0)],
+        wgsl: include_str!("../shaders/pixelate.wgsl"),
     },
-    MasterEffectDef {
-        kind: MasterEffectKind::Kaleidoscope,
+    EffectDef {
+        kind: EffectKind::Kaleidoscope,
         name: "万華鏡",
-        shader: "kaleidoscope.wgsl",
+        params: &[
+            // 1 = そのまま、2 = 左右ミラー、3 以上 = 万華鏡
+            param_int("segments", "分割数", 1.0, 12.0, 6.0),
+            param("rotation", "回転(度)", 0.0, 360.0, 0.0),
+        ],
+        wgsl: include_str!("../shaders/kaleidoscope.wgsl"),
     },
-    MasterEffectDef {
-        kind: MasterEffectKind::TileGrid,
+    EffectDef {
+        kind: EffectKind::TileGrid,
         name: "画面分割",
-        shader: "tile_grid.wgsl",
+        params: &[param_int("divisions", "分割数", 1.0, 4.0, 2.0)],
+        wgsl: include_str!("../shaders/tile_grid.wgsl"),
     },
-    MasterEffectDef {
-        kind: MasterEffectKind::Glitch,
+    EffectDef {
+        kind: EffectKind::Glitch,
         name: "グリッチ",
-        shader: "glitch.wgsl",
+        params: &[
+            param("density", "ズレる帯の多さ", 0.0, 1.0, 0.6),
+            param("shift", "横ズレ幅", 0.0, 0.3, 0.1),
+            param("scanline", "走査線", 0.0, 1.0, 0.5),
+            param("speed", "切り替え速さ(回/秒)", 1.0, 30.0, 10.0),
+        ],
+        wgsl: include_str!("../shaders/glitch.wgsl"),
     },
-    MasterEffectDef {
-        kind: MasterEffectKind::RadialBlur,
+    EffectDef {
+        kind: EffectKind::RadialBlur,
         name: "集中線ぼかし",
-        shader: "radial_blur.wgsl",
+        params: &[
+            param("strength", "強さ", 0.0, 0.3, 0.15),
+            param("center_x", "中心X", 0.0, 1.0, 0.5),
+            param("center_y", "中心Y", 0.0, 1.0, 0.5),
+        ],
+        wgsl: include_str!("../shaders/radial_blur.wgsl"),
     },
 ];
 
-impl MasterEffectKind {
-    pub fn def(self) -> &'static MasterEffectDef {
-        MASTER_EFFECT_DEFS
+impl EffectKind {
+    pub fn def(self) -> &'static EffectDef {
+        EFFECT_DEFS
             .iter()
             .find(|d| d.kind == self)
-            .expect("MASTER_EFFECT_DEFS に登録されていない MasterEffectKind")
+            .expect("EFFECT_DEFS に登録されていない EffectKind")
     }
 }
 
-// ---------- トラックエフェクト（第2段階・複数ノブ） ----------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TrackEffect {
-    pub kind: TrackEffectKind,
-    pub knobs: Vec<u8>, // ノブの値 0〜255。個数は kind.def().knobs.len() と同じ
+impl EffectDef {
+    // 全パラメーターの初期値
+    pub fn defaults(&self) -> Vec<f32> {
+        self.params.iter().map(|p| p.default).collect()
+    }
 }
 
-impl TrackEffect {
-    pub fn new(kind: TrackEffectKind) -> Self {
+impl EffectParamDef {
+    // 0.0〜1.0 → min〜max（整数のパラメーターは丸める）
+    pub fn from_unit(&self, t: f32) -> f32 {
+        let v = self.min + (self.max - self.min) * t.clamp(0.0, 1.0);
+        if self.integer { v.round() } else { v }
+    }
+
+    // 保存用の 0〜255 → min〜max
+    pub fn from_u8(&self, v: u8) -> f32 {
+        self.from_unit(v as f32 / 255.0)
+    }
+
+    // min〜max → 保存用の 0〜255
+    pub fn to_u8(&self, v: f32) -> u8 {
+        let t = if self.max > self.min { (v - self.min) / (self.max - self.min) } else { 0.0 };
+        (t.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+}
+
+// ---------- プリセット（環境設定に保存） ----------
+
+// マスターにしたとき、1ノブが何を動かすか
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MasterKnob {
+    Mix,          // 原画とエフェクト後の混ぜ具合（パラメーターはプリセットのまま）
+    Param(usize), // MIX 100% で、このパラメーターだけを min〜max で動かす（他はプリセットのまま）
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectPreset {
+    pub name: String,
+    pub effect: EffectKind,
+    pub params: Vec<u8>, // パラメーターの値 0〜255（min〜max に対応）。個数は effect.def().params.len() と同じ
+    pub mix: u8,         // トラックエフェクトに呼び出したときの MIX 0〜255
+    pub master_knob: MasterKnob, // マスターエフェクトにしたときの1ノブの割り当て
+}
+
+// 最初から入っているプリセット（値は min〜max の実際の値で書く）
+//   (名前, エフェクト, パラメーター, マスターにしたときの1ノブ)
+pub const BUILTIN_PRESETS: &[(&str, EffectKind, &[f32], MasterKnob)] = &[
+    ("モノクロ", EffectKind::Monochrome, &[1.3], MasterKnob::Mix),
+    ("輪郭抽出", EffectKind::Outline, &[1.0, 4.0, 1.0], MasterKnob::Mix),
+    ("色ズレ", EffectKind::RgbShift, &[0.03, 0.0], MasterKnob::Param(0)), // ズレ幅
+    ("モザイク", EffectKind::Pixelate, &[16.0], MasterKnob::Param(0)),   // マスの大きさ
+    ("万華鏡", EffectKind::Kaleidoscope, &[6.0, 0.0], MasterKnob::Param(0)), // 分割数（1 そのまま → 2 ミラー → 万華鏡）
+    ("画面分割", EffectKind::TileGrid, &[2.0], MasterKnob::Param(0)),    // 分割数
+    ("グリッチ", EffectKind::Glitch, &[0.6, 0.1, 0.5, 10.0], MasterKnob::Mix),
+    ("集中線ぼかし", EffectKind::RadialBlur, &[0.15, 0.5, 0.5], MasterKnob::Param(0)), // 強さ
+];
+
+impl EffectPreset {
+    // 最初から入っているプリセット一覧（環境設定が無いとき・初回起動時に使う）
+    pub fn builtins() -> Vec<EffectPreset> {
+        BUILTIN_PRESETS
+            .iter()
+            .map(|(name, effect, values, master_knob)| {
+                let defs = effect.def().params;
+                assert_eq!(values.len(), defs.len(), "BUILTIN_PRESETS の {name}: 値の個数がパラメーターと違う");
+                EffectPreset {
+                    name: (*name).to_owned(),
+                    effect: *effect,
+                    params: defs.iter().zip(values.iter()).map(|(d, v)| d.to_u8(*v)).collect(),
+                    mix: 255,
+                    master_knob: *master_knob,
+                }
+            })
+            .collect()
+    }
+}
+
+// ---------- マスターエフェクト（常に1ノブ） ----------
+
+// プロジェクトに保存する。プリセットから作り、中身を写して持つ
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MasterEffect {
+    pub name: String,            // 表示名（元のプリセット名）
+    pub effect: EffectKind,      // 中身のエフェクト
+    pub params: Vec<u8>,         // パラメーターの固定値 0〜255
+    pub knob_mode: MasterKnob,   // 1ノブが何を動かすか
+    pub knob: u8,                // ノブの値 0〜255
+}
+
+impl MasterEffect {
+    pub fn from_preset(p: &EffectPreset) -> Self {
         Self {
-            kind,
-            knobs: vec![0; kind.def().knobs.len()],
+            name: p.name.clone(),
+            effect: p.effect,
+            params: p.params.clone(),
+            knob_mode: p.master_knob,
+            knob: 0,
+        }
+    }
+
+    // GPU に渡す (MIX, パラメーター)
+    pub fn resolve(&self) -> (f32, Vec<f32>) {
+        let defs = self.effect.def().params;
+        let mut values: Vec<f32> = defs.iter().zip(&self.params).map(|(d, v)| d.from_u8(*v)).collect();
+        match self.knob_mode {
+            MasterKnob::Mix => (self.knob as f32 / 255.0, values),
+            MasterKnob::Param(i) => {
+                values[i] = defs[i].from_u8(self.knob);
+                (1.0, values)
+            }
         }
     }
 }
 
-// 第2段階でここに追加していく（今は空）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TrackEffectKind {}
+// ============================================================
+// 環境設定（PCごと。AppData の settings.json に保存。プロジェクトには入らない）
+// ============================================================
 
-pub struct TrackEffectDef {
-    pub kind: TrackEffectKind,
-    pub name: &'static str,
-    pub knobs: &'static [&'static str], // ノブの名前（個数 = ノブ数）
-    pub shader: &'static str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MuteMode {
+    #[default]
+    StopPlayback, // 再生を止める（デコードも止めて軽くする。解除すると頭から再生）
+    HideOnly,     // 描画しないだけ（裏で再生は続ける。解除しても途中から）
 }
 
-pub const TRACK_EFFECT_DEFS: &[TrackEffectDef] = &[];
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)] // 項目が増えても古い settings.json を読めるように
+pub struct AppSettings {
+    pub output_width: u32, // 出力解像度
+    pub output_height: u32,
+    pub mute_mode: MuteMode,
+    pub effect_presets: Vec<EffectPreset>, // エフェクトのプリセット（トラックに呼び出す／マスターにする）
+    // TODO: MIDI の割り当て、Link の設定
+}
 
-impl TrackEffectKind {
-    pub fn def(self) -> &'static TrackEffectDef {
-        TRACK_EFFECT_DEFS
-            .iter()
-            .find(|d| d.kind == self)
-            .expect("TRACK_EFFECT_DEFS に登録されていない TrackEffectKind")
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            output_width: 1920,
+            output_height: 1080,
+            mute_mode: MuteMode::default(),
+            effect_presets: EffectPreset::builtins(),
+        }
+    }
+}
+
+// ---------- トラックエフェクト（第2段階・複数パラメーター） ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackEffect {
+    pub kind: EffectKind,
+    pub params: Vec<u8>, // パラメーターの値 0〜255（min〜max に対応）。個数は kind.def().params.len() と同じ
+    pub mix: u8,         // 原画とエフェクト後の混ぜ具合 0〜255
+}
+
+impl TrackEffect {
+    pub fn new(kind: EffectKind) -> Self {
+        let def = kind.def();
+        Self {
+            kind,
+            params: def.params.iter().map(|p| p.to_u8(p.default)).collect(),
+            mix: 255,
+        }
+    }
+
+    // プリセットを呼び出す
+    pub fn from_preset(p: &EffectPreset) -> Self {
+        Self { kind: p.effect, params: p.params.clone(), mix: p.mix }
+    }
+
+    // 今の値をプリセットにする（マスターにしたときの1ノブは MIX にしておく。設定画面で変えられる）
+    pub fn to_preset(&self, name: &str) -> EffectPreset {
+        EffectPreset {
+            name: name.to_owned(),
+            effect: self.kind,
+            params: self.params.clone(),
+            mix: self.mix,
+            master_knob: MasterKnob::Mix,
+        }
+    }
+
+    // GPU に渡す (MIX, パラメーター)
+    pub fn resolve(&self) -> (f32, Vec<f32>) {
+        let def = self.kind.def();
+        let params = def.params.iter().zip(&self.params).map(|(p, v)| p.from_u8(*v)).collect();
+        (self.mix as f32 / 255.0, params)
     }
 }
 
@@ -393,14 +602,8 @@ impl Default for Project {
             bpm: 120.0,
             lfos: Vec::new(),
             assets: Vec::new(),
-            // 第1段階：8種類を1スロットずつ並べておく
-            master_effects: MASTER_EFFECT_DEFS
-                .iter()
-                .map(|d| MasterEffect {
-                    kind: d.kind,
-                    knob: 0,
-                })
-                .collect(),
+            // 最初は組み込みプリセット8種を1スロットずつ並べておく
+            master_effects: EffectPreset::builtins().iter().map(MasterEffect::from_preset).collect(),
         }
     }
 }

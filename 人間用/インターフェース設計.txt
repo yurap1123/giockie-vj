@@ -57,7 +57,8 @@ mod（LFO）の設定値
         MasterOpacity　　　　　　　　　　　　　マスターの Opacity
         TrackBlock { deck, track }　　　　　　 再生ブロックの切り替え
         MasterEffect { slot }　　　　　　　　　マスターエフェクトのノブ
-        TrackEffect { deck, track, slot, knob }トラックエフェクトのノブ（第2段階）
+        TrackEffect { deck, track, slot, knob }トラックエフェクトのパラメーター（第2段階）
+        　　　　　　　　　　　　　　　　　　　 knob = パラメーターの番号。params.len() と同じ番号なら MIX
         LfoHz(LfoId)　　　　　　　　　　　　　 別の LFO の Hz の値
         ※トラック系は Active シーンのトラックを指す。追加予定のものはここに足す
 作業フォルダのパス
@@ -77,13 +78,74 @@ mod（LFO）の設定値
         動画（mov mp4 m4v avi mkv webm wmv）→ Hap、画像（png jpg jpeg bmp gif webp）→ Pic
         TODO：HAP 変換、Pic を1フレームの動画に変換
     素材サムネ：GiockieTestApp.thumbnails: HashMap<AssetId, egui::TextureHandle>　保存×
+エフェクト本体（マスター・トラック共通）
+    EffectDef { kind: EffectKind, name: 表示名, params: &[EffectParamDef], wgsl: include_str!("../shaders/〜.wgsl") }
+    一覧は types.rs の EFFECT_DEFS。EffectKind：Monochrome, Outline, RgbShift, Pixelate,
+                                               Kaleidoscope, TileGrid, Glitch, RadialBlur
+    パラメーター：EffectParamDef { id: WGSL での名前, label: 表示名, min, max, default, integer: 整数か }
+      1エフェクト MAX_EFFECT_PARAMS（8）個まで
+    MIX（原画とエフェクト後の混ぜ具合 0.0〜1.0）はどのエフェクトにも共通で GPU 側がやる
+    WGSL は exe に埋め込む（直したらビルドし直し。配布は exe だけでよい）
+    WGSL の書き方（shaders/〜.wgsl）
+      fn effect(uv: vec2f) -> vec4f { … } を1つ書くだけ。MIX 100% のときの絵を返す。中で使えるもの：
+        src(uv) 入力の色 / p_<id>() パラメーター（min〜max の実際の値）/ u.time 秒 / u.size 出力の大きさ(px)
+    エフェクトの追加：EffectKind と EFFECT_DEFS に1つずつ足して shaders/ に WGSL を置く
+エフェクトのプリセット（環境設定に保存。PCごと）
+    エフェクト本体＋パラメーターの値＋MIX に名前を付けたもの。　AppSettings.effect_presets: Vec<EffectPreset>　環境設定○
+    EffectPreset { name, effect: EffectKind, params: Vec<u8>（0〜255）, mix: u8, master_knob: MasterKnob }
+    使い道：トラックエフェクトに呼び出す（TrackEffect::from_preset）／設定画面でマスターエフェクトにする
+    今のトラックエフェクトの値からプリセットを作る：TrackEffect::to_preset(名前)
+    最初から入っているもの：BUILTIN_PRESETS の8種（EffectPreset::builtins()）
+      モノクロ、輪郭抽出、色ズレ、モザイク、万華鏡、画面分割、グリッチ、集中線ぼかし
 マスターエフェクト
     スロット順に並ぶ。常にワンノブ。　Project.master_effects: Vec<MasterEffect>　保存○
-    MasterEffect { kind: MasterEffectKind, knob: u8（0〜255） }
-    MasterEffectKind：Monochrome, Outline, RgbShift, Pixelate,
-                      Kaleidoscope, TileGrid, Glitch, RadialBlur
-    エフェクトの追加は types.rs の MasterEffectKind と MASTER_EFFECT_DEFS に1行ずつ足し、
-    shaders/ に WGSL を置くだけ
+    設定画面でプリセットから作る（MasterEffect::from_preset）。プロジェクトにはプリセットの中身を写して保存
+    （別の PC で開いても同じ絵になる。元のプリセットを後で変えても、作ったマスターエフェクトは変わらない）
+    MasterEffect { name, effect: EffectKind, params: Vec<u8>, knob_mode: MasterKnob, knob: u8（0〜255） }
+    1ノブが動かすもの（knob_mode）：
+      MasterKnob::Mix      … 原画とエフェクト後の混ぜ具合（パラメーターは固定値のまま）
+      MasterKnob::Param(i) … MIX 100% で、パラメーター i だけを min〜max で動かす
+    MasterEffect::resolve() -> (MIX, パラメーター)  … GPU に渡す値を作る
+    組み込みプリセットの割り当て：
+      Mix   ：モノクロ、輪郭抽出、グリッチ
+      Param ：色ズレ（ズレ幅）、モザイク（マスの大きさ）、万華鏡（分割数）、画面分割（分割数）、集中線ぼかし（強さ）
+    ノブ 0 のときはどれも原画のまま（cargo test で組み込み8種を確認している）
+GPU の部品（src/gpu.rs）
+    GpuTexture　GPU 上の絵1枚（入力・出力・途中結果）。upload_rgba で動画フレームを書き込む
+    GpuTexture.clear(encoder, 色) で1色に塗る（Deck の透明の土台など）
+    BlendPass 　　入力2 → 出力1。run(…, bottom, top, out, BlendMode, opacity, &Transform2D)
+                  bottom は出力と同じ大きさ、top（動画）はどんな大きさでもよい。
+                  top を Transform2D どおりに置きながら重ねる（置く処理と重ねる処理を1パスで）。
+                  拡大率 1.0 = 比率そのままで出力に収まる大きさ（動画の外は透明）。
+                  位置 -1.0〜1.0（1.0 で中心が右端／上端まで）、回転は時計回りの度。
+                  そのまま重ねるときは Transform2D::default()。
+                  色はアルファ付き。下が透明な所ではブレンドモードに関係なく上の絵がそのまま出る
+                  （W3C の合成式。一番下のトラックが Multiply などでも黒くならない）
+    CrossfadePass 入力2 → 出力1。run(…, a, b, out, x)　A×(1−x)＋B×x の線形（真ん中で両方 50%）
+    EffectPass　　入力1 → 出力1。EffectPass::for_effect(device, EffectKind) で作る
+                  run(…, input, out, mix, &params, time_sec)
+                  MIX は BlendPass を使わず、エフェクトのシェーダーの中で原画と混ぜる（1パスで済む）
+    フレームの最初に各パスの begin_frame() を呼ぶ。出力先は入力と別の絵にする
+GPU 合成（src/render.rs）
+    GiockieTestApp.renderer: Option<VjRenderer>　保存×（wgpu が使えなければ None で出力は空）
+    VjRenderer::new(render_state, 幅, 高さ)　起動時に1回（GiockieTestApp::new(cc) の中）
+    render_frame(&RenderInput { scene, master_effects, master_opacity, time_sec }, frames) -> RenderOutputs
+      frames = PlayManager::collect_frames()（そのフレームで新しく届いた絵だけ。届かないトラックは前の絵のまま）
+      ① 届いたフレームをトラックごとのテクスチャに書き込む（素材が替わったトラックの古い絵は捨てる）
+      ② Deck ごとに、透明の土台へ トラック8 → … → トラック1 の順に BlendPass で重ねる
+         動画の無いトラック（空・選択なし・Mute／Solo で非表示・Opacity 0・まだ1枚も届いていない）は飛ばす
+      ③ Deck の絵を黒の上に置いて A出力・B出力
+      ④ A と B を CrossfadePass → マスターエフェクトを上から順に（MIX 0 は飛ばす）
+         → 黒の上にマスターOpacity で重ねる → Main
+      合成用のテクスチャはすべて出力解像度。egui には register_native_texture で登録して TextureId を返す
+    set_output_size(幅, 高さ)　出力解像度が変わったら作り直す（毎フレーム AppSettings の値で呼んでいる）
+    move_track(side, from, to)　トラックの並べ替えで動画テクスチャも付け替える
+    TODO：トラック個別エフェクト（第2段階）、LFO による値の変化はまだ合成に反映していない
+環境設定（PCごと。AppData の settings.json）
+    AppSettings { output_width, output_height（出力解像度。初期値 1920×1080）,
+                  mute_mode: MuteMode（StopPlayback 再生を止める / HideOnly 描画しないだけ）,
+                  effect_presets: Vec<EffectPreset> }　環境設定○（プロジェクトには入らない）
+    TODO：MIDI の割り当て、Link の設定。settings.json の読み書きはまだ
 UIの「今どこを選択中か」
     GiockieTestApp.ui_sel: UiSelection　保存×
     UiSelection {
@@ -96,9 +158,7 @@ UIの「今どこを選択中か」
 メインアウト / A・Bアウト
     それぞれの今の1フレーム。　保存×
     GiockieTestApp.outputs: RenderOutputs { main, a_out, b_out: Option<egui::TextureId> }
-    今（Step 0）は仮表示：各 Deck の一番上に見えているトラックの1枚を A/B に、
-    クロスフェーダーが寄っている側を Main に出すだけ（GiockieTestApp.preview）。
-    Step 1 以降で VjRenderer::render_frame(...) の合成結果に置き換える。
+    VjRenderer::render_frame(...) の合成結果（下の「GPU 合成」を参照）。
 
 
 ====================================================================
@@ -151,9 +211,10 @@ Mute（M）
 Solo（S）
     これだけ表示。　solo: bool　保存○
 トラック個別エフェクト（第2段階）
-    複数ノブ。第1段階は空。　effects: Vec<TrackEffect>　保存○
-    TrackEffect { kind: TrackEffectKind, knobs: Vec<u8>（0〜255） }
-    エフェクトの追加は TrackEffectKind と TRACK_EFFECT_DEFS に1行ずつ足す
+    複数パラメーター。第1段階は空。　effects: Vec<TrackEffect>　保存○
+    TrackEffect { kind: EffectKind, params: Vec<u8>（0〜255 → 各パラメーターの min〜max）, mix: u8（0〜255） }
+    エフェクト本体（EFFECT_DEFS）をそのまま使う。TrackEffect::new(kind) で初期値・MIX 100% になる
+    TrackEffect::resolve() -> (MIX, パラメーター)  … GPU に渡す値を作る
 動画プレイヤー
     ロード済みシーン（最大2つ）だけが持つ。PlayManager.players の (DeckSide, トラック番号) ごとに1つ。　保存×
     （「1. グローバル」の「ロード済みシーンのメモリ」を参照）
@@ -168,7 +229,10 @@ Solo（S）
 変形（位置・拡大・回転・反転）
     transform: Transform2D { pos_x, pos_y, scale, rotation, flip_h, flip_v } 保存○
     pos_x / pos_y：位置オフセット -1.0〜1.0（中央 = 0.0）
-    scale    ：拡大率（比率そのままで出力解像度いっぱいが 1.0）
+    scale    ：拡大率（比率そのままで出力解像度に収まる大きさが 1.0。縦動画も引き延ばさない）
+    TODO：縦横の比率を手で調整するつまみ（そざい setting）を今後追加する
+          0 = 元の比率、− に振ると縦につぶれる、＋ に振ると横につぶれる
+          （Transform2D に1つ値を足して、BlendPass で表示の大きさの縦・横に掛けるだけで済む）
     rotation   ：回転角 0.0〜360.0
     flip_h / flip_v：左右反転 / 上下反転（bool）
 再生モード
