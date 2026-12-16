@@ -3,11 +3,13 @@ mod clock; // BPM・tap・LFO
 mod gpu; // GPU の部品（BlendPass 2→1 / EffectPass 1→1）
 mod link; // Ableton Link（テンポ同期）
 mod midi; // MIDI 入力（midir）
+mod platform; // OS の見分け（OS ごとに出せる情報・使える機能の判定）
 mod player; //playerをインクルード
 mod project; // 保存・ファイル管理
 mod render; // GPU 合成
 mod screens; // 全画面出力のモニター一覧
 mod settings; // 環境設定（settings.json）の読み書き
+mod sysmon; // CPU・RAM・GPU・VRAM の負荷（出力の右に出す）
 mod types; //typesをインクルード
 
 use app::GiockieTestApp;

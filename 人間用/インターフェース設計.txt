@@ -34,6 +34,18 @@
     マスターアウトの Opacity 0.0〜1.0。　Project.master_opacity: f32　保存○
 BPM
     BPM の数値。　Project.bpm: f32　保存○
+負荷の表示（出力の右。保存×）
+    GiockieTestApp.perf: PerfMeter　tick(時刻, cpu_usage, sysmon) を毎フレーム呼ぶ。0.5 秒ごとに text / tooltip を作り直す
+      FPS = 0.5 秒に描いたフレーム数 ÷ 経過秒、遅延 = eframe の frame.info().cpu_usage（1フレームの処理時間）の平均
+    GiockieTestApp.sysmon: Option<SysMonitor>（src/sysmon.rs）　new() で wgpu の GPU の (vendor, device) を渡して始める
+      別スレッドで 0.5 秒ごと（sysmon::INTERVAL）に測り、latest() -> Option<SysStats> で読む
+      SysStats { cpu, ram_used, ram_total（sysinfo）, gpu, vram_used, vram_total, gpu_name（Windows だけ。他は None） }
+      GPU：PDH「\GPU Engine(*)\Utilization Percentage」を、描画に使っている GPU（DXGI の LUID で見分ける）の
+           エンジンごとに全プロセス分足し、一番大きいエンジンの値（タスクマネージャーと同じ見方）
+      VRAM：PDH「\GPU Adapter Memory(*)\Dedicated Usage」／ DXGI の DedicatedVideoMemory
+OS の見分け（src/platform.rs）
+    Os::current() -> Os（Windows / MacOs / Linux / Other）。OS ごとに出せる情報・使える機能の判定はここに足す
+      has_gpu_stats()：GPU 使用率・VRAM を出せるか（今は Windows だけ）
 BPMシークエンサーの状態
     tap 計測用時刻、現在の拍 0〜3（表示は [1]〜[4]）、拍の進み具合 0.0〜1.0。
     GiockieTestApp.beat: BeatClock { bpm, beat: u8, phase: f32, total_beats: f64, beat_changed: bool }　保存×

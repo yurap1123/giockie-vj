@@ -88,8 +88,11 @@ pub struct GiockieTestApp {
     pub fullscreen_border: bool, // 出力の外周に白い枠線を出す（プロジェクターの位置合わせ用）
     pub fullscreen_shared: std::sync::Arc<std::sync::Mutex<FullscreenShared>>, // 出力ウィンドウに渡す値（別に描くので共有する）
     pub fullscreen_close: std::sync::Arc<std::sync::atomic::AtomicBool>, // 出力ウィンドウで Esc が押された
+    // ---- 負荷の表示（出力の右） ----
+    pub sysmon: Option<crate::sysmon::SysMonitor>, // CPU・RAM・GPU・VRAM（別スレッドで 0.5 秒ごと）
+    pub perf: PerfMeter,                           // FPS・遅延（描画側で数える）
     // ---- mod ----
-    pub mod_tab: usize,        // mod パネルで開いているタブ（Mod1 = 0）
+    pub mod_tab: usize,       // mod パネルで開いているタブ（Mod1 = 0）
     pub listen: Option<usize>, // Listen 中の Mod の番号（None = Listen していない）
     pub mod_spots: Vec<(egui::Rect, ModTarget)>, // このフレームで描いた「アサインできる場所」
     pub listen_button: Option<egui::Rect>, // Listen ボタンの場所（Listen 中も押せるように）
@@ -118,6 +121,61 @@ pub struct FullscreenShared {
     pub tex: Option<egui::TextureId>, // マスター出力
     pub aspect: f32,                  // 出力解像度の横÷縦
     pub border: bool,                 // 外周に白い枠線
+}
+
+// 出力の右の「FPS: 遅延: CPU: RAM: GPU: VRAM:」。0.5 秒ごとに数え直して文字を作り直す
+#[derive(Default)]
+pub struct PerfMeter {
+    since: f64,   // 数え始めた時刻（秒）
+    frames: u32,  // その間に描いたフレーム数
+    cpu_sum: f32, // その間の1フレームの処理時間の合計（秒）
+    pub text: String,
+    pub tooltip: String,
+}
+
+impl PerfMeter {
+    // 毎フレーム呼ぶ。now = ctx の時刻、cpu = 前のフレームの処理時間（eframe の cpu_usage）
+    pub fn tick(&mut self, now: f64, cpu: Option<f32>, sys: Option<&crate::sysmon::SysMonitor>) {
+        self.frames += 1;
+        self.cpu_sum += cpu.unwrap_or(0.0);
+        let elapsed = now - self.since;
+        if elapsed < crate::sysmon::INTERVAL.as_secs_f64() && !self.text.is_empty() {
+            return;
+        }
+        let fps = self.frames as f64 / elapsed.max(1e-6);
+        let latency_ms = self.cpu_sum / self.frames as f32 * 1000.0;
+        (self.since, self.frames, self.cpu_sum) = (now, 0, 0.0);
+
+        // 出力の幅（320）に入るよう、RAM・VRAM は使用率（%）で出し、GB はホバーの説明に出す
+        let os = crate::platform::Os::current();
+        let stats = sys.and_then(|s| s.latest());
+        let s = stats.as_ref();
+        let pct = |used: Option<u64>, total: Option<u64>| match (used, total) {
+            (Some(u), Some(t)) if t > 0 => format!("{:.0}%", u as f64 / t as f64 * 100.0),
+            _ => "-".to_owned(),
+        };
+        let gb = |used: Option<u64>, total: Option<u64>| match (used, total) {
+            (Some(u), Some(t)) => crate::sysmon::gb_pair(u, t),
+            _ => "-".to_owned(),
+        };
+        let cpu = s.map_or("-".to_owned(), |s| format!("{:.0}%", s.cpu));
+        let (ram_used, ram_total) = (s.map(|s| s.ram_used), s.map(|s| s.ram_total));
+        let mut text = format!("FPS: {fps:.0} 遅延: {latency_ms:.1}ms CPU: {cpu} RAM: {}", pct(ram_used, ram_total));
+        let mut detail = format!("RAM：{}（PC 全体）", gb(ram_used, ram_total));
+        if os.has_gpu_stats() {
+            let gpu = s.and_then(|s| s.gpu).map_or("-".to_owned(), |g| format!("{g:.0}%"));
+            let (vram_used, vram_total) = (s.and_then(|s| s.vram_used), s.and_then(|s| s.vram_total));
+            text += &format!(" GPU: {gpu} VRAM: {}", pct(vram_used, vram_total));
+            let name = s.and_then(|s| s.gpu_name.clone()).unwrap_or_else(|| "取得できません".to_owned());
+            detail += &format!("\nVRAM：{}（専用ビデオメモリ。PC 全体）\nGPU：{name}", gb(vram_used, vram_total));
+        } else {
+            detail += &format!("\nGPU / VRAM：{} では表示しません", os.name());
+        }
+        self.text = text;
+        self.tooltip = format!(
+            "{detail}\n\n0.5 秒ごとに更新\nFPS：1秒に描いた回数\n遅延：1フレームの処理にかかった時間（このアプリ）\nCPU / RAM / GPU：PC 全体の使用率（GPU は一番忙しいエンジン）"
+        );
+    }
 }
 
 // 設定ウィンドウのタブ
@@ -188,6 +246,8 @@ impl Default for GiockieTestApp {
             fullscreen_border: false,
             fullscreen_shared: Default::default(),
             fullscreen_close: Default::default(),
+            sysmon: None, // new() で GPU が分かってから始める
+            perf: PerfMeter::default(),
             mod_tab: 0,
             listen: None,
             mod_spots: Vec::new(),
@@ -840,7 +900,13 @@ impl GiockieTestApp {
         ui.horizontal_top(|ui| {
             // 出力（マスター）
             ui.vertical(|ui| {
-                ui.label("出力");
+                // 負荷の表示で列が広がらないよう、モニターの幅に固定（入りきらなければ … で切り、全文はホバーで）
+                ui.set_max_width(320.0);
+                ui.horizontal(|ui| {
+                    ui.label("出力");
+                    ui.add(egui::Label::new(egui::RichText::new(&self.perf.text).size(9.5).weak()).truncate())
+                        .on_hover_text(format!("{}\n\n{}", self.perf.text, self.perf.tooltip));
+                });
                 monitor(ui, egui::vec2(320.0, 180.0), self.outputs.main, "Main");
                 // マスターOpacity（トラックと同じ見た目の横フェーダー。上段の高さに収まる細さ）
                 let r = opacity_bar(ui, &mut self.project.master_opacity, 320.0, 10.0)
@@ -3031,13 +3097,20 @@ impl GiockieTestApp {
             }
             None => app.status_text = "wgpu が使えないため映像を合成できません".to_owned(),
         }
+        // 負荷の表示：描画に使っている GPU を測る（ベンダー ID・デバイス ID で見分ける）
+        let gpu_id = cc.wgpu_render_state.as_ref().map(|s| {
+            let info = s.adapter.get_info();
+            (info.vendor, info.device)
+        });
+        app.sysmon = Some(crate::sysmon::SysMonitor::start(gpu_id));
         app
     }
 }
 
 impl eframe::App for GiockieTestApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.perf.tick(ctx.input(|i| i.time), frame.info().cpu_usage, self.sysmon.as_ref());
 
         // ---- 毎フレームの更新（各チームのスタブを呼ぶだけ） ----
         let dt = ctx.input(|i| i.stable_dt);

@@ -19,9 +19,11 @@ serde_json = "1.0.157"
 spout2-rs = "0.1.1"
 zip = { version = "9.9.0", default-features = false }
 raw-window-handle = "0.6" # メインウィンドウの HWND を取る（全画面出力で「今の操作画面」を出すため）
+sysinfo = "0.40.5" # CPU・RAM の使用率（出力の右の表示）
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] } # モニター一覧
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_Performance"] } # モニター一覧、GPU 使用率（PDH）
+windows = { version = "0.62", features = ["Win32_Graphics_Dxgi"] } # VRAM の量・GPU の見分け（DXGI）
 
 [dev-dependencies]
 pollster = "1" # テストで GPU を同期的に準備する用（eframe が既に使っている）
