@@ -19,6 +19,45 @@ pub struct BeatClock {
     pub beat_changed: bool, // このフレームで拍が切り替わったか
 }
 
+// ---- tap ----
+const TAP_KEEP: usize = 16; // 使う tap の数（新しい方から）
+const TAP_RESET_SECS: f64 = 2.0; // これより空いたら計り直し（ただし下の拍数ぶんより短い時は続き）
+const TAP_RESET_BEATS: f64 = 4.5; // 4拍抜けまでは続きとして扱う
+const TAP_DOUBLE_RATIO: f64 = 0.5; // 1拍の半分より短い間隔は二度押しとして無視
+const TAP_MIN_GAP_SECS: f64 = 0.1; // テンポが分からない時の二度押しの判定（600 BPM 相当）
+const TAP_BPM_RANGE: std::ops::RangeInclusive<f64> = 20.0..=300.0; // BPM 欄と同じ範囲
+
+// tap した時刻（秒。最初の tap が 0）から1拍の秒数を推定する。3回以上で Some
+//   一拍抜け（間隔がほぼ2倍）や二拍抜け（3倍）も推定できるように：
+//   1. いちばん短い間隔を仮の1拍にする（二度押しは tap_at で弾いてあるので、短い方が抜けの無い間隔）
+//   2. 各間隔が仮の1拍の何個ぶんかを四捨五入で決め、各 tap が「何拍目か」を出す
+//   3. 「何拍目か」と時刻に直線を引き（最小二乗法）、傾きを1拍の秒数にする（押すタイミングのブレを全体でならす）
+pub fn estimate_beat_period(times: &[f64]) -> Option<f64> {
+    if times.len() < 3 {
+        return None;
+    }
+    let gaps: Vec<f64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    let base = gaps.iter().copied().fold(f64::INFINITY, f64::min);
+    if base <= 0.0 {
+        return None;
+    }
+    let mut beats = vec![0.0f64];
+    for g in &gaps {
+        let n = (g / base).round().max(1.0);
+        beats.push(beats.last().unwrap() + n);
+    }
+    let count = times.len() as f64;
+    let mean_b = beats.iter().sum::<f64>() / count;
+    let mean_t = times.iter().sum::<f64>() / count;
+    let (mut num, mut den) = (0.0, 0.0);
+    for (b, t) in beats.iter().zip(times) {
+        num += (b - mean_b) * (t - mean_t);
+        den += (b - mean_b) * (b - mean_b);
+    }
+    let period = num / den;
+    TAP_BPM_RANGE.contains(&(60.0 / period)).then_some(period)
+}
+
 pub struct ClockEngine {
     tap_times: Vec<Instant>, // tap 計測用
     total_beats: f64,
@@ -40,7 +79,6 @@ impl ClockEngine {
 
     // 毎フレーム呼ぶ。dt_sec = 前のフレームからの経過秒
     pub fn update(&mut self, bpm: f32, dt_sec: f32) -> BeatClock {
-        // TODO: 拍を進める（今は仮実装）
         let prev = self.total_beats.floor();
         self.total_beats += (bpm as f64 / 60.0) * dt_sec as f64;
         BeatClock {
@@ -67,11 +105,46 @@ impl ClockEngine {
         }
     }
 
-    // [tap] が押されたら呼ぶ。新しい BPM が決まったら Some(bpm)
+    // [tap] が押されたら呼ぶ。新しい BPM が決まったら Some(bpm)（3回目から）
+    //   押した瞬間を拍の頭にそろえる（ランプの [n] が押したタイミングで光り始める）
     pub fn tap(&mut self) -> Option<f32> {
-        // TODO: tap_times から平均間隔を出して BPM にする
-        self.tap_times.push(Instant::now());
-        None
+        self.tap_at(Instant::now())
+    }
+
+    // tap の本体（テストで時刻を渡せるように分けてある）
+    pub fn tap_at(&mut self, now: Instant) -> Option<f32> {
+        let period = self.tap_period(); // 今わかっている1拍の秒数
+        if let Some(&last) = self.tap_times.last() {
+            let gap = now.saturating_duration_since(last).as_secs_f64();
+            match period {
+                // うっかり二度押し（半拍より短い）は無かったことにする
+                Some(p) if gap < p * TAP_DOUBLE_RATIO => return None,
+                None if gap < TAP_MIN_GAP_SECS => return None,
+                _ => {}
+            }
+            // しばらく押さなかったら計り直し（一拍・二拍抜けは続きとして扱う）
+            let reset = TAP_RESET_SECS.max(period.unwrap_or(0.0) * TAP_RESET_BEATS);
+            if gap > reset {
+                self.tap_times.clear();
+            }
+        }
+        self.tap_times.push(now);
+        if self.tap_times.len() > TAP_KEEP {
+            self.tap_times.remove(0); // 新しい方だけ使う（テンポを変えた時に早く追いつく）
+        }
+        self.total_beats = self.total_beats.round(); // 押した瞬間を拍の頭に
+        self.tap_period().map(|p| (60.0 / p) as f32)
+    }
+
+    // tap_times から1拍の秒数を出す（3回押すまでは None）
+    fn tap_period(&self) -> Option<f64> {
+        let first = *self.tap_times.first()?;
+        let times: Vec<f64> = self
+            .tap_times
+            .iter()
+            .map(|t| t.saturating_duration_since(first).as_secs_f64())
+            .collect();
+        estimate_beat_period(&times)
     }
 
     // 拍の頭に合わせ直す（[1] を押した時など）
@@ -234,6 +307,56 @@ mod tests {
         assert!(near(at(0.25 + 0.01, 0.5), 1.0));
         assert!(near(at(0.25 + 0.7 * 0.375, 0.5), 0.0)); // 4→10 の間の 70%（PW 50% の外）
         assert!(near(at(0.25 + 0.7 * 0.375, 1.0), 1.0)); // PW 100% なら次の音まで 1
+    }
+
+    // 秒の列で tap して、最後に返った BPM
+    fn tap_secs(secs: &[f64]) -> Option<f32> {
+        let mut clock = ClockEngine::new();
+        let t0 = Instant::now();
+        let mut bpm = None;
+        for s in secs {
+            if let Some(b) = clock.tap_at(t0 + std::time::Duration::from_secs_f64(*s)) {
+                bpm = Some(b);
+            }
+        }
+        bpm
+    }
+
+    fn near_bpm(got: Option<f32>, want: f32) -> bool {
+        got.is_some_and(|b| (b - want).abs() < 0.5)
+    }
+
+    // 120 BPM ちょうど。2回までは決まらず、3回目から出る
+    #[test]
+    fn tap_steady() {
+        assert_eq!(tap_secs(&[0.0, 0.5]), None);
+        assert!(near_bpm(tap_secs(&[0.0, 0.5, 1.0]), 120.0));
+        assert!(near_bpm(tap_secs(&[0.0, 0.5, 1.0, 1.5, 2.0]), 120.0));
+    }
+
+    // 一拍抜け・二拍抜けがあっても 120 のまま（半分の BPM にならない）
+    #[test]
+    fn tap_missed_beats() {
+        assert!(near_bpm(tap_secs(&[0.0, 0.5, 1.5, 2.0]), 120.0)); // 1.0 が抜け
+        assert!(near_bpm(tap_secs(&[0.0, 0.5, 1.0, 2.5, 3.0]), 120.0)); // 1.5 と 2.0 が抜け
+        assert!(near_bpm(tap_secs(&[0.0, 1.0, 1.5]), 120.0)); // 最初の間が抜け
+    }
+
+    // 押すタイミングが ±20ms ずれても 128 BPM 近くになる
+    #[test]
+    fn tap_jitter() {
+        let p = 60.0 / 128.0;
+        let jitter = [0.0, 0.02, -0.015, 0.01, -0.02, 0.015, 0.0, -0.01];
+        let secs: Vec<f64> = jitter.iter().enumerate().map(|(i, j)| i as f64 * p + j).collect();
+        assert!(near_bpm(tap_secs(&secs), 128.0));
+    }
+
+    // 二度押しは無視、長く空いたら計り直し
+    #[test]
+    fn tap_double_and_reset() {
+        assert!(near_bpm(tap_secs(&[0.0, 0.5, 1.0, 1.05, 1.5]), 120.0)); // 1.05 は二度押し
+        // 120 で3回 → 10秒空けて 90 で3回 → 90
+        assert!(near_bpm(tap_secs(&[0.0, 0.5, 1.0, 11.0, 11.0 + 2.0 / 3.0, 11.0 + 4.0 / 3.0]), 90.0));
     }
 }
 

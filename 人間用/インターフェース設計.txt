@@ -38,6 +38,10 @@ BPMシークエンサーの状態
     tap 計測用時刻、現在の拍 0〜3（表示は [1]〜[4]）、拍の進み具合 0.0〜1.0。
     GiockieTestApp.beat: BeatClock { bpm, beat: u8, phase: f32, total_beats: f64, beat_changed: bool }　保存×
     tap 計測は GiockieTestApp.clock: ClockEngine が持つ（src/clock.rs）
+      tap() -> Option<f32>：3回目から BPM を返す（Some なら project.bpm に入れる）。押した瞬間に total_beats を四捨五入して拍の頭にそろえる
+      estimate_beat_period(&[秒]) -> Option<f64>：1拍の秒数。いちばん短い間隔を仮の1拍にして各 tap が何拍目かを決め、
+        「何拍目か」と時刻の最小二乗の傾きを1拍にする（一拍抜けは2拍として数える）
+      二度押し（半拍未満）は無視、2秒以上かつ4.5拍以上空いたら tap_times をクリア。tap_times は新しい方から16個
 mod の設定値（mod パネルの Mod1, Mod2 … のタブ）
     [+] で追加、× で削除。新しいプロジェクトには Mod1（マニュアル）が1つある。
     Project.mods: Vec<ModData>　保存○（古い project.json に無ければ空）
