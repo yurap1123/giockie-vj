@@ -14,6 +14,10 @@ fn effect(uv: vec2f) -> vec4f {
     var p = uv - 0.5;
     p.x *= aspect;
     let r = length(p);
+    // ちょうど中心は atan2(0, 0) が GPU によって NaN になり黒い点が出るので、中心の色をそのまま返す
+    if (r < 1e-6) {
+        return src(vec2f(0.5));
+    }
     var a = atan2(p.y, p.x) + radians(p_rotation());
     let seg = 2.0 * PI / n;
     a = abs(((a % seg) + seg) % seg - seg * 0.5); // 扇形の中で折り返す

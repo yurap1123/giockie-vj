@@ -2376,13 +2376,18 @@ impl GiockieTestApp {
             return;
         };
 
+        // 【Windows】再生中の ffmpeg が hap/ の動画を開いたままだと、load_zip が古いファイルを消せない
+        //   （削除は使用中エラー、上書きは通ってしまう → 前のプロジェクトの素材が hap/ に残り、次の保存に混ざる）
+        //   なので展開の前に全プレイヤーを止める（PlayManager の Drop が ffmpeg の kill と wait まで待つ）。
+        //   読み込みに失敗しても、次のフレームの sync_scene が今のシーンを再生し直す。
+        self.standby = None;
+        self.standby_rx = None;
+        self.standby_play = None;
+        self.play = PlayManager::new();
+
         match crate::project::load_zip(&zip_path, &self.workspace_dir) {
             Ok(loaded) => {
-                // 現在の再生状態・Standby・キャッシュをリセットして新プロジェクトに差し替え
-                self.standby = None;
-                self.standby_rx = None;
-                self.standby_play = None;
-                self.play = PlayManager::new();
+                // キャッシュをリセットして新プロジェクトに差し替え（プレイヤーは上で止めてある）
                 self.thumbnails.clear();
                 self.unconverted.clear();
                 self.project = loaded;

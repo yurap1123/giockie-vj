@@ -74,6 +74,12 @@ impl VideoPlayer {
             };
 
             // -re: 元の動画のFPSで再生 / -stream_loop -1: 無限ループ
+            // TODO(再生速度): SlotData.speed はまだ ffmpeg に渡していない（保存されるだけで効かない）。実装するときの注意：
+            //   ・-re は「1.0倍速で読む」ブレーキなので倍速が効かない → "-re" を "-readrate", "{speed}" に替える（FFmpeg 5.0 以降）
+            //   ・-readrate 0 は「制限なし（全力で読む）」の意味。speed 0 の一時停止は ffmpeg を止める等で別に作る
+            //   ・速度を変えて play() し直すと頭からになる → 今の位置を覚えて -ss で渡す
+            //   ・speed は DragValue で、ドラッグ中は毎フレーム値が変わる → 再起動は 0.15 秒ほど間を空ける（デバウンス）か、
+            //     drag_stopped() で確定する。sync_scene で (素材ID, speed) を比べるようにする場合も同じ
             let Ok(mut child) = FfmpegCommand::new()
                 .args(["-re", "-stream_loop", "-1"])
                 .input(path_str)

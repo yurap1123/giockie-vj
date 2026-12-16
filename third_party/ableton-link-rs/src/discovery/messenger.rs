@@ -144,11 +144,7 @@ impl Messenger {
 
                 // Check if Link is enabled before processing ALIVE and RESPONSE messages
                 // BYEBYE messages should still be processed even when disabled to properly clean up peers
-                let is_enabled = if let Ok(enabled_guard) = enabled.try_lock() {
-                    *enabled_guard
-                } else {
-                    false
-                };
+                let is_enabled = enabled.lock().map(|g| *g).unwrap_or(false);
 
                 if let SocketAddr::V4(src) = src {
                     debug!(
@@ -268,11 +264,7 @@ pub async fn broadcast_state(
 
                 if delay < Duration::from_millis(1) {
                     // Only broadcast if Link is enabled
-                    let should_broadcast = if let Ok(enabled_guard) = enabled.try_lock() {
-                        *enabled_guard
-                    } else {
-                        false
-                    };
+                    let should_broadcast = enabled.lock().map(|g| *g).unwrap_or(false);
 
                     if should_broadcast {
                         send_peer_state(s.clone(), peer_state.clone(), ttl, ALIVE, to, lbt).await;

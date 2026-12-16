@@ -90,6 +90,10 @@ mod の設定値（mod パネルの Mod1, Mod2 … のタブ）
 作業フォルダのパス
     ZIPを展開した AppData\Local\...\workspace の場所（/hap/ の親フォルダ）。
     GiockieTestApp.workspace_dir: PathBuf　保存×
+    プロジェクトを開くとき（load_zip）は workspace/hap を消してから展開する。
+    ※Windows は再生中の ffmpeg が開いているファイルを消せない（上書きは通ってしまう）ので、
+      load_zip の前に play / standby_play を捨てて ffmpeg を全部止める。hap を消せなければ読み込みはエラーにする
+      （黙って続けると前のプロジェクトの素材が hap に残り、次の保存の ZIP に混ざるため）。
 素材パレット
     Project.assets: Vec<AssetData>　保存○
     AssetData {
@@ -322,5 +326,11 @@ Solo（S）
 再生速度   
     初期値 1.0。同じ素材でもブロックごとに変えられるよう、素材側ではなくブロック側に持つ。
     speed: f32　保存○
+    ※今は保存されるだけで再生には効いていない（ffmpeg に渡していない）。実装するときの注意：
+      ・ffmpeg の -re は「1.0倍速で読む」ので倍速にならない。-re の代わりに -readrate {speed} を使う（FFmpeg 5.0 以降）
+      ・-readrate 0 は「制限なし」の意味になる。speed 0（一時停止）は別の仕組みで作る
+      ・速度を変えるには ffmpeg の起動し直しが要り、そのままだと動画が頭からになる → 今の位置を -ss で渡す
+      ・DragValue のドラッグ中は毎フレーム値が変わるので、毎回起動し直すと固まる
+        → 前回の起動し直しから 0.15 秒ほど空ける（デバウンス）か、ドラッグを離したときだけ反映する
 動画元のBPM（第2段階）
     未入力なら None。　source_bpm: Option<f32>　保存○

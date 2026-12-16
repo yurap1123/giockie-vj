@@ -405,7 +405,7 @@ impl Controller {
     }
 
     pub async fn enable(&mut self) {
-        if let Ok(mut enabled) = self.enabled.try_lock() {
+        if let Ok(mut enabled) = self.enabled.lock() {
             *enabled = true;
         }
 
@@ -434,7 +434,7 @@ impl Controller {
     pub async fn disable(&mut self) {
         // Send bye bye message before disabling to properly notify other peers
         use crate::discovery::messenger::send_byebye;
-        let node_id = if let Ok(peer_state) = self.peer_state.try_lock() {
+        let node_id = if let Ok(peer_state) = self.peer_state.lock() {
             peer_state.node_state.node_id
         } else {
             return; // If we can't get the node_id, we can't send bye message
@@ -445,13 +445,13 @@ impl Controller {
         );
         send_byebye(node_id);
 
-        if let Ok(mut enabled) = self.enabled.try_lock() {
+        if let Ok(mut enabled) = self.enabled.lock() {
             *enabled = false;
             info!("Set Link enabled state to false");
         }
 
         // Reset peer count to 0 when disabled, like the C++ implementation
-        if let Ok(mut counter) = self.session_peer_counter.try_lock() {
+        if let Ok(mut counter) = self.session_peer_counter.lock() {
             counter.session_peer_count = 0;
             info!("Reset session peer count to 0");
         }
@@ -605,7 +605,7 @@ impl Controller {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
-            .try_lock()
+            .lock()
             .map(|enabled| *enabled)
             .unwrap_or(false)
     }

@@ -258,8 +258,10 @@ pub fn load_zip(zip_path: &Path, workspace: &Path) -> Result<Project, String> {
 
     // 2. 展開先（workspace/hap）をクリーンな状態にして作り直す
     let hap_dir = workspace.join("hap");
+    // 消せなかったら止める（黙って続けると前のプロジェクトの素材が残り、次の保存に混ざる）
+    // ※呼ぶ側で再生中の ffmpeg を全部止めておくこと（Windows は使用中のファイルを消せない）
     if hap_dir.exists() {
-        let _ = fs::remove_dir_all(&hap_dir);
+        fs::remove_dir_all(&hap_dir).map_err(|e| format!("古い素材フォルダ(hap)を消せません: {e}"))?;
     }
     fs::create_dir_all(&hap_dir).map_err(|e| format!("hapフォルダ作成失敗: {e}"))?;
 
