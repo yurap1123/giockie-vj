@@ -2,6 +2,7 @@
 name = "giockie-test"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-or-later" # Ableton Link（ableton-link-rs, GPL-3.0）を使うため。全文はルートの LICENSE
 
 [dependencies]
 ableton-link-rs = { path = "third_party/ableton-link-rs" } # Ableton Link（pure Rust。Windows で動くよう手を入れたコピー）
