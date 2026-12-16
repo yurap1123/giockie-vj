@@ -30,9 +30,9 @@ pub struct SceneId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AssetId(pub u32);
 
-// LFO の固有ID（LFO → 別のLFOの Hz を揺らす時に使う）
+// Mod の固有ID（Mod → 別の LFO の Hz を揺らす時に使う。タブの並びが変わってもずれない）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct LfoId(pub u32);
+pub struct ModId(pub u32);
 
 // ============================================================
 // Enum
@@ -77,19 +77,109 @@ pub enum LfoSource {
 }
 
 // LFO の自波形
+// 中身はどれも「Phase / PW / Curve の3つのノブで作る1つの波」。波形はそのプリセットで、
+// 動かせるノブ以外は決まった値に固定される（Waveform::knobs / fixed_pw / fixed_curve）
+//   Sine  … Phase                （PW 100%・Curve 75%）
+//   Tri   … Phase                （PW 100%・Curve 50%）
+//   Saw   … Phase, Curve         （PW 100%・山の頂点が終わりにある）
+//   Pulse … Phase, PW            （Curve 100%）
+//   Jersey / Jesus / DnB … Phase, PW, Curve（1小節 16分のリズムの位置で山が立つ）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Waveform {
     #[default]
     Sine,
-    Cos,
-    Saw,
     Tri,
-    PulseEarly, // パルス（先上がり）
-    PulseLate,  // パルス（あと上がり）
-    PulseMid,   // パルス（真ん中上がり）
-    Jersey,     // リズムパターン（形は要定義）
-    Jesus,      // リズムパターン（形は要定義）
-    DnB,        // リズムパターン（形は要定義）
+    Saw,
+    Pulse,
+    Jersey, // タン、タン、タッタッタッ
+    Jesus,  // Baile Funk〜Indonesian Bounce の7つ打ち
+    DnB,    // タン、タッ、タ、たっ（キックとスネア）
+}
+
+// LFO の各ノブ（どれも 0.0〜1.0）を動かせるか
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LfoKnobs {
+    pub phase: bool,
+    pub pw: bool,
+    pub curve: bool,
+}
+
+pub const ALL_WAVEFORMS: [Waveform; 7] = [
+    Waveform::Sine,
+    Waveform::Tri,
+    Waveform::Saw,
+    Waveform::Pulse,
+    Waveform::Jersey,
+    Waveform::Jesus,
+    Waveform::DnB,
+];
+
+impl Waveform {
+    pub fn name(self) -> &'static str {
+        match self {
+            Waveform::Sine => "Sine",
+            Waveform::Tri => "Tri",
+            Waveform::Saw => "Saw",
+            Waveform::Pulse => "Pulse",
+            Waveform::Jersey => "Jersey",
+            Waveform::Jesus => "Jesus",
+            Waveform::DnB => "DnB",
+        }
+    }
+
+    // 動かせるノブ
+    pub fn knobs(self) -> LfoKnobs {
+        match self {
+            Waveform::Sine | Waveform::Tri => LfoKnobs {
+                phase: true,
+                pw: false,
+                curve: false,
+            },
+            Waveform::Saw => LfoKnobs {
+                phase: true,
+                pw: false,
+                curve: true,
+            },
+            Waveform::Pulse => LfoKnobs {
+                phase: true,
+                pw: true,
+                curve: false,
+            },
+            Waveform::Jersey | Waveform::Jesus | Waveform::DnB => LfoKnobs {
+                phase: true,
+                pw: true,
+                curve: true,
+            },
+        }
+    }
+
+    // 固定のノブの値（None なら LfoSettings の値を使う）
+    pub fn fixed_pw(self) -> Option<f32> {
+        match self {
+            Waveform::Sine | Waveform::Tri | Waveform::Saw => Some(1.0),
+            _ => None,
+        }
+    }
+
+    pub fn fixed_curve(self) -> Option<f32> {
+        match self {
+            Waveform::Sine => Some(0.75),
+            Waveform::Tri => Some(0.5),
+            Waveform::Pulse => Some(1.0),
+            _ => None,
+        }
+    }
+
+    // リズムパターン：1小節（16分 × 16）の中で山が立つ位置。None なら普通の波（1周に山1つ）
+    //   ここの数字を変えればリズムを直せる
+    pub fn rhythm(self) -> Option<&'static [u8]> {
+        match self {
+            Waveform::Jersey => Some(&[0, 4, 8, 11, 14]), // タン、タン、タッタッタッ
+            Waveform::Jesus => Some(&[0, 3, 4, 6, 9, 10, 12]), // 7つ打ち（1始まりで 1,4,5,7,10,11,13）
+            Waveform::DnB => Some(&[0, 4, 10, 12]),            // キック、スネア、キック、スネア
+            _ => None,
+        }
+    }
 }
 
 // LFO の速さ
@@ -124,8 +214,9 @@ impl BeatDiv {
     }
 }
 
-// LFO のモジュレーション先（トラック系は Active シーンのトラックを指す）
-// 追加予定のものはここに足していく
+// Mod のアサイン先（トラック系は Active シーンのトラックを指す）
+// 追加予定のものはここに足していく。今 Listen でアサインできるのは
+// Crossfader / TrackOpacity / MasterOpacity / TrackBlock / MasterEffect
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModTarget {
     Crossfader, // A/B スライダー
@@ -147,7 +238,7 @@ pub enum ModTarget {
         slot: u8,
         knob: u8, // パラメーターの番号（TrackEffect.params の何番目か）。params.len() と同じ番号なら MIX
     }, // トラックエフェクトのパラメーター（第2段階・複数パラメーター）
-    LfoHz(LfoId), // 別の LFO の Hz の値
+    LfoHz(ModId), // 別の LFO の Hz の値
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -172,12 +263,13 @@ pub enum PlayMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
-    pub scenes: Vec<SceneData>,            // [+] で増やせる
-    pub active_scene: SceneId,             // 再生中のシーン（保存する）
-    pub master_opacity: f32,               // マスターアウトの Opacity 0.0〜1.0
-    pub bpm: f32,                          // BPM の数値だけ保存
-    pub lfos: Vec<LfoData>,                // UIの許す限り追加可能
-    pub assets: Vec<AssetData>,            // 素材パレット
+    pub scenes: Vec<SceneData>, // [+] で増やせる
+    pub active_scene: SceneId,  // 再生中のシーン（保存する）
+    pub master_opacity: f32,    // マスターアウトの Opacity 0.0〜1.0
+    pub bpm: f32,               // BPM の数値だけ保存
+    #[serde(default)]
+    pub mods: Vec<ModData>, // mod パネルの Mod1, Mod2 …（タブの順）
+    pub assets: Vec<AssetData>, // 素材パレット
     pub master_effects: Vec<MasterEffect>, // スロット順に並ぶ
 }
 
@@ -243,14 +335,84 @@ pub struct AssetData {
     pub source: String,
 }
 
+// ---------- Mod（mod パネルのタブ1つ） ----------
+// 値 0.0〜1.0 を作り、アサイン先それぞれの範囲（min〜max）に当てはめて上書きする
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LfoData {
-    pub id: LfoId,
-    pub enabled: bool,
+pub struct ModData {
+    pub id: ModId,
+    pub kind: ModKind,
+    pub assigns: Vec<ModAssign>, // アサイン先（Listen で1つずつ増える）
+}
+
+// Mod の種類
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ModKind {
+    Lfo(LfoSettings),      // 波形で自動に揺らす（中身は次で実装）
+    Manual { value: f32 }, // つまみで値を指定（マクロ）0.0〜1.0
+}
+
+// LFO の設定（計算は clock.rs の lfo_value）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)] // 項目が増えても古い project.json を読めるように
+pub struct LfoSettings {
     pub source: LfoSource,
-    pub rate: LfoRate,
-    pub target: Option<ModTarget>, // 未設定なら None
-    pub depth: f32,                // 強さ 0.0〜1.0
+    pub rate: LfoRate, // 1周の長さ（リズムパターンは1周 = 1小節分のパターン）
+    pub phase: f32,    // 始まる位置のずらし 0.0〜1.0（1周ぶん）
+    pub pw: f32,       // 山の幅 0.0〜1.0（リズムは次の音までの間のうちの割合）
+    pub curve: f32,    // 山の形 0 = 鋭いとげ、50% = 三角、75% = Sine、100% = 四角（Pulse）
+}
+
+impl Default for LfoSettings {
+    fn default() -> Self {
+        Self {
+            source: LfoSource::Wave(Waveform::Sine),
+            rate: LfoRate::Beat(BeatDiv::One),
+            phase: 0.0,
+            pw: 0.5,
+            curve: 0.5,
+        }
+    }
+}
+
+// アサイン先1つ。Mod の値 v のとき、アサイン先 = min + (max − min) × v（どちらも 0.0〜1.0 の割合）
+// min > max にすると逆向きに動く
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ModAssign {
+    pub target: ModTarget,
+    pub min: f32,
+    pub max: f32,
+}
+
+impl ModAssign {
+    pub fn new(target: ModTarget) -> Self {
+        Self {
+            target,
+            min: 0.0,
+            max: 1.0,
+        }
+    }
+
+    pub fn map(&self, v: f32) -> f32 {
+        (self.min + (self.max - self.min) * v.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+    }
+}
+
+impl ModData {
+    pub fn new_manual(id: ModId) -> Self {
+        Self {
+            id,
+            kind: ModKind::Manual { value: 0.0 },
+            assigns: Vec::new(),
+        }
+    }
+
+    // アサイン先を足す（同じものが既にあれば足さない）
+    pub fn add_assign(&mut self, target: ModTarget) {
+        if !self.assigns.iter().any(|a| a.target == target) {
+            self.assigns.push(ModAssign::new(target));
+        }
+    }
 }
 
 // ============================================================
@@ -293,7 +455,7 @@ pub enum EffectKind {
 
 // パラメーター1つの定義
 pub struct EffectParamDef {
-    pub id: &'static str,    // WGSL で使う名前（英数字と _。WGSL では p_<id>() で読める）
+    pub id: &'static str, // WGSL で使う名前（英数字と _。WGSL では p_<id>() で読める）
     pub label: &'static str, // 表示名
     pub min: f32,
     pub max: f32,
@@ -313,12 +475,38 @@ pub struct EffectDef {
     pub wgsl: &'static str,
 }
 
-const fn param(id: &'static str, label: &'static str, min: f32, max: f32, default: f32) -> EffectParamDef {
-    EffectParamDef { id, label, min, max, default, integer: false }
+const fn param(
+    id: &'static str,
+    label: &'static str,
+    min: f32,
+    max: f32,
+    default: f32,
+) -> EffectParamDef {
+    EffectParamDef {
+        id,
+        label,
+        min,
+        max,
+        default,
+        integer: false,
+    }
 }
 
-const fn param_int(id: &'static str, label: &'static str, min: f32, max: f32, default: f32) -> EffectParamDef {
-    EffectParamDef { id, label, min, max, default, integer: true }
+const fn param_int(
+    id: &'static str,
+    label: &'static str,
+    min: f32,
+    max: f32,
+    default: f32,
+) -> EffectParamDef {
+    EffectParamDef {
+        id,
+        label,
+        min,
+        max,
+        default,
+        integer: true,
+    }
 }
 
 pub const EFFECT_DEFS: &[EffectDef] = &[
@@ -422,7 +610,11 @@ impl EffectParamDef {
 
     // min〜max → 保存用の 0〜255
     pub fn to_u8(&self, v: f32) -> u8 {
-        let t = if self.max > self.min { (v - self.min) / (self.max - self.min) } else { 0.0 };
+        let t = if self.max > self.min {
+            (v - self.min) / (self.max - self.min)
+        } else {
+            0.0
+        };
         (t.clamp(0.0, 1.0) * 255.0).round() as u8
     }
 }
@@ -449,13 +641,48 @@ pub struct EffectPreset {
 //   (名前, エフェクト, パラメーター, マスターにしたときの1ノブ)
 pub const BUILTIN_PRESETS: &[(&str, EffectKind, &[f32], MasterKnob)] = &[
     ("モノクロ", EffectKind::Monochrome, &[1.3], MasterKnob::Mix),
-    ("輪郭抽出", EffectKind::Outline, &[1.0, 4.0, 1.0], MasterKnob::Mix),
-    ("色ズレ", EffectKind::RgbShift, &[0.03, 0.0], MasterKnob::Param(0)), // ズレ幅
-    ("モザイク", EffectKind::Pixelate, &[16.0], MasterKnob::Param(0)),   // マスの大きさ
-    ("万華鏡", EffectKind::Kaleidoscope, &[6.0, 0.0], MasterKnob::Param(0)), // 分割数（1 そのまま → 2 ミラー → 万華鏡）
-    ("画面分割", EffectKind::TileGrid, &[2.0], MasterKnob::Param(0)),    // 分割数
-    ("グリッチ", EffectKind::Glitch, &[0.6, 0.1, 0.5, 10.0], MasterKnob::Mix),
-    ("集中線ぼかし", EffectKind::RadialBlur, &[0.15, 0.5, 0.5], MasterKnob::Param(0)), // 強さ
+    (
+        "輪郭抽出",
+        EffectKind::Outline,
+        &[1.0, 4.0, 1.0],
+        MasterKnob::Mix,
+    ),
+    (
+        "色ズレ",
+        EffectKind::RgbShift,
+        &[0.03, 0.0],
+        MasterKnob::Param(0),
+    ), // ズレ幅
+    (
+        "モザイク",
+        EffectKind::Pixelate,
+        &[16.0],
+        MasterKnob::Param(0),
+    ), // マスの大きさ
+    (
+        "万華鏡",
+        EffectKind::Kaleidoscope,
+        &[6.0, 0.0],
+        MasterKnob::Param(0),
+    ), // 分割数（1 そのまま → 2 ミラー → 万華鏡）
+    (
+        "画面分割",
+        EffectKind::TileGrid,
+        &[2.0],
+        MasterKnob::Param(0),
+    ), // 分割数
+    (
+        "グリッチ",
+        EffectKind::Glitch,
+        &[0.6, 0.1, 0.5, 10.0],
+        MasterKnob::Mix,
+    ),
+    (
+        "集中線ぼかし",
+        EffectKind::RadialBlur,
+        &[0.15, 0.5, 0.5],
+        MasterKnob::Param(0),
+    ), // 強さ
 ];
 
 impl EffectPreset {
@@ -465,11 +692,19 @@ impl EffectPreset {
             .iter()
             .map(|(name, effect, values, master_knob)| {
                 let defs = effect.def().params;
-                assert_eq!(values.len(), defs.len(), "BUILTIN_PRESETS の {name}: 値の個数がパラメーターと違う");
+                assert_eq!(
+                    values.len(),
+                    defs.len(),
+                    "BUILTIN_PRESETS の {name}: 値の個数がパラメーターと違う"
+                );
                 EffectPreset {
                     name: (*name).to_owned(),
                     effect: *effect,
-                    params: defs.iter().zip(values.iter()).map(|(d, v)| d.to_u8(*v)).collect(),
+                    params: defs
+                        .iter()
+                        .zip(values.iter())
+                        .map(|(d, v)| d.to_u8(*v))
+                        .collect(),
                     mix: 255,
                     master_knob: *master_knob,
                 }
@@ -483,13 +718,13 @@ impl EffectPreset {
 // プロジェクトに保存する。プリセットから作り、中身を写して持つ
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MasterEffect {
-    pub name: String,            // 表示名（元のプリセット名）
-    pub effect: EffectKind,      // 中身のエフェクト
-    pub params: Vec<u8>,         // パラメーターの固定値 0〜255
-    pub knob_mode: MasterKnob,   // 1ノブが何を動かすか
-    pub knob: u8,                // ノブの値 0〜255
+    pub name: String,          // 表示名（元のプリセット名）
+    pub effect: EffectKind,    // 中身のエフェクト
+    pub params: Vec<u8>,       // パラメーターの固定値 0〜255
+    pub knob_mode: MasterKnob, // 1ノブが何を動かすか
+    pub knob: u8,              // ノブの値 0〜255
     #[serde(default = "default_true")] // 古い project.json（この項目が無い）はオン扱い
-    pub enabled: bool,           // オン／オフ（オフなら合成で飛ばす。ノブの値は残る）
+    pub enabled: bool, // オン／オフ（オフなら合成で飛ばす。ノブの値は残る）
 }
 
 fn default_true() -> bool {
@@ -511,7 +746,11 @@ impl MasterEffect {
     // GPU に渡す (MIX, パラメーター)
     pub fn resolve(&self) -> (f32, Vec<f32>) {
         let defs = self.effect.def().params;
-        let mut values: Vec<f32> = defs.iter().zip(&self.params).map(|(d, v)| d.from_u8(*v)).collect();
+        let mut values: Vec<f32> = defs
+            .iter()
+            .zip(&self.params)
+            .map(|(d, v)| d.from_u8(*v))
+            .collect();
         match self.knob_mode {
             MasterKnob::Mix => (self.knob as f32 / 255.0, values),
             MasterKnob::Param(i) => {
@@ -530,7 +769,7 @@ impl MasterEffect {
 pub enum MuteMode {
     #[default]
     StopPlayback, // 再生を止める（デコードも止めて軽くする。解除すると頭から再生）
-    HideOnly,     // 描画しないだけ（裏で再生は続ける。解除しても途中から）
+    HideOnly, // 描画しないだけ（裏で再生は続ける。解除しても途中から）
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -540,7 +779,7 @@ pub struct AppSettings {
     pub output_height: u32,
     pub mute_mode: MuteMode,
     pub effect_presets: Vec<EffectPreset>, // エフェクトのプリセット（トラックに呼び出す／マスターにする）
-    // TODO: MIDI の割り当て、Link の設定
+                                           // TODO: MIDI の割り当て、Link の設定
 }
 
 impl Default for AppSettings {
@@ -575,7 +814,11 @@ impl TrackEffect {
 
     // プリセットを呼び出す
     pub fn from_preset(p: &EffectPreset) -> Self {
-        Self { kind: p.effect, params: p.params.clone(), mix: p.mix }
+        Self {
+            kind: p.effect,
+            params: p.params.clone(),
+            mix: p.mix,
+        }
     }
 
     // 今の値をプリセットにする（マスターにしたときの1ノブは MIX にしておく。設定画面で変えられる）
@@ -592,7 +835,12 @@ impl TrackEffect {
     // GPU に渡す (MIX, パラメーター)
     pub fn resolve(&self) -> (f32, Vec<f32>) {
         let def = self.kind.def();
-        let params = def.params.iter().zip(&self.params).map(|(p, v)| p.from_u8(*v)).collect();
+        let params = def
+            .params
+            .iter()
+            .zip(&self.params)
+            .map(|(p, v)| p.from_u8(*v))
+            .collect();
         (self.mix as f32 / 255.0, params)
     }
 }
@@ -607,10 +855,13 @@ impl Default for Project {
             active_scene: first,
             master_opacity: 1.0,
             bpm: 120.0,
-            lfos: Vec::new(),
+            mods: vec![ModData::new_manual(ModId(1))], // 最初から Mod1 が1つある
             assets: Vec::new(),
             // 最初は組み込みプリセット8種を1スロットずつ並べておく
-            master_effects: EffectPreset::builtins().iter().map(MasterEffect::from_preset).collect(),
+            master_effects: EffectPreset::builtins()
+                .iter()
+                .map(MasterEffect::from_preset)
+                .collect(),
         }
     }
 }
@@ -690,17 +941,17 @@ impl DeckData {
 }
 
 impl Project {
-    // Active シーンのトラックを並べ替えて、LFO の行き先（トラック番号）も一緒に付け替える
+    // Active シーンのトラックを並べ替えて、Mod のアサイン先（トラック番号）も一緒に付け替える
     pub fn move_track(&mut self, scene_idx: usize, side: DeckSide, from: usize, to: usize) {
         if from == to {
             return;
         }
         self.scenes[scene_idx].deck_mut(side).move_track(from, to);
-        for lfo in &mut self.lfos {
-            match &mut lfo.target {
-                Some(ModTarget::TrackOpacity { deck, track })
-                | Some(ModTarget::TrackBlock { deck, track })
-                | Some(ModTarget::TrackEffect { deck, track, .. })
+        for a in self.mods.iter_mut().flat_map(|m| m.assigns.iter_mut()) {
+            match &mut a.target {
+                ModTarget::TrackOpacity { deck, track }
+                | ModTarget::TrackBlock { deck, track }
+                | ModTarget::TrackEffect { deck, track, .. }
                     if *deck == side =>
                 {
                     *track = moved_index(*track as usize, from, to) as u8;
@@ -708,6 +959,104 @@ impl Project {
                 _ => {}
             }
         }
+    }
+
+    // マスターエフェクトの i 番と j 番を入れ替える（Mod のアサイン先も付け替える）
+    pub fn swap_master_effects(&mut self, i: usize, j: usize) {
+        self.master_effects.swap(i, j);
+        for a in self.mods.iter_mut().flat_map(|m| m.assigns.iter_mut()) {
+            if let ModTarget::MasterEffect { slot } = &mut a.target {
+                if *slot as usize == i {
+                    *slot = j as u8;
+                } else if *slot as usize == j {
+                    *slot = i as u8;
+                }
+            }
+        }
+    }
+
+    // マスターエフェクトの i 番を消す（そこへのアサインは外し、後ろの番号は1つ詰める）
+    pub fn remove_master_effect(&mut self, i: usize) {
+        self.master_effects.remove(i);
+        for m in &mut self.mods {
+            m.assigns
+                .retain(|a| a.target != ModTarget::MasterEffect { slot: i as u8 });
+            for a in &mut m.assigns {
+                if let ModTarget::MasterEffect { slot } = &mut a.target
+                    && *slot as usize > i
+                {
+                    *slot -= 1;
+                }
+            }
+        }
+    }
+
+    // 各 Mod の値（0.0〜1.0）を Active シーンとマスターに書き込む（毎フレーム、合成の前に呼ぶ）
+    //   mod_value … Mod 1つの今の値を返す関数（LFO の計算は clock.rs）
+    pub fn apply_mods(&mut self, mod_value: impl Fn(&ModData) -> f32) {
+        let idx = self
+            .scenes
+            .iter()
+            .position(|s| s.id == self.active_scene)
+            .unwrap_or(0);
+        let values: Vec<f32> = self.mods.iter().map(&mod_value).collect();
+        let assigns: Vec<(ModAssign, f32)> = self
+            .mods
+            .iter()
+            .zip(values)
+            .flat_map(|(m, v)| m.assigns.iter().map(move |a| (*a, v)))
+            .collect();
+        for (a, v) in assigns {
+            let x = a.map(v);
+            let scene = &mut self.scenes[idx];
+            match a.target {
+                ModTarget::Crossfader => scene.crossfader = (x * 255.0).round() as u8,
+                ModTarget::TrackOpacity { deck, track } => {
+                    if let Some(t) = scene.deck_mut(deck).tracks.get_mut(track as usize) {
+                        t.opacity = x;
+                    }
+                }
+                ModTarget::MasterOpacity => self.master_opacity = x,
+                ModTarget::TrackBlock { deck, track } => {
+                    if let Some(t) = scene.deck_mut(deck).tracks.get_mut(track as usize) {
+                        t.block_pos = Some(x);
+                    }
+                }
+                ModTarget::MasterEffect { slot } => {
+                    if let Some(fx) = self.master_effects.get_mut(slot as usize) {
+                        fx.knob = (x * 255.0).round() as u8;
+                    }
+                }
+                ModTarget::TrackEffect { .. } | ModTarget::LfoHz(_) => {} // TODO: 第2段階・LFO 実装時
+            }
+        }
+    }
+}
+
+// アサイン先の表示名（mod パネルの一覧用）
+pub fn mod_target_label(t: &ModTarget, master_effects: &[MasterEffect]) -> String {
+    let side = |d: &DeckSide| match d {
+        DeckSide::A => "A",
+        DeckSide::B => "B",
+    };
+    match t {
+        ModTarget::Crossfader => "A/B フェーダー".to_owned(),
+        ModTarget::TrackOpacity { deck, track } => format!("{}-{} Opacity", side(deck), track + 1),
+        ModTarget::MasterOpacity => "マスターOpacity".to_owned(),
+        ModTarget::TrackBlock { deck, track } => format!("{}-{} ブロック", side(deck), track + 1),
+        ModTarget::MasterEffect { slot } => match master_effects.get(*slot as usize) {
+            Some(fx) => format!("FX {}", fx.name),
+            None => format!("FX {}", slot + 1),
+        },
+        ModTarget::TrackEffect {
+            deck,
+            track,
+            slot,
+            knob,
+        } => {
+            format!("{}-{} FX{} p{}", side(deck), track + 1, slot + 1, knob + 1)
+        }
+        ModTarget::LfoHz(id) => format!("LFO {} の Hz", id.0),
     }
 }
 
@@ -839,4 +1188,59 @@ pub struct UiSelection {
     pub selected_slot: u8,      // そざい setting で編集中のブロック
     pub palette_tab: AssetKind, // [Vid][Pic][Spout]
     pub screen: ScreenMode,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // マニュアルの Mod：値を範囲（min〜max）に当てはめてアサイン先を上書きする
+    #[test]
+    fn manual_mod_overwrites_targets() {
+        let mut p = Project::default();
+        let m = &mut p.mods[0];
+        m.kind = ModKind::Manual { value: 0.5 };
+        m.add_assign(ModTarget::Crossfader);
+        m.add_assign(ModTarget::MasterOpacity);
+        m.add_assign(ModTarget::TrackOpacity {
+            deck: DeckSide::B,
+            track: 2,
+        });
+        m.add_assign(ModTarget::MasterEffect { slot: 1 });
+        m.add_assign(ModTarget::Crossfader); // 同じものは2つ付かない
+        assert_eq!(m.assigns.len(), 4);
+        m.assigns[1].min = 1.0; // マスターOpacity は逆向き（1.0 → 0.0）
+        m.assigns[1].max = 0.0;
+        m.assigns[2].min = 0.2; // 20%〜60%
+        m.assigns[2].max = 0.6;
+
+        p.apply_mods(|m| match m.kind {
+            ModKind::Manual { value } => value,
+            _ => 0.0,
+        });
+        let s = &p.scenes[0];
+        assert_eq!(s.crossfader, 128);
+        assert!((p.master_opacity - 0.5).abs() < 1e-6);
+        assert!((s.deck_b.tracks[2].opacity - 0.4).abs() < 1e-6);
+        assert_eq!(p.master_effects[1].knob, 128);
+    }
+
+    // マスターエフェクトを並べ替え・削除すると、アサイン先の番号も付いていく
+    #[test]
+    fn master_effect_reorder_keeps_assigns() {
+        let mut p = Project::default();
+        p.mods[0].add_assign(ModTarget::MasterEffect { slot: 0 });
+        p.mods[0].add_assign(ModTarget::MasterEffect { slot: 3 });
+        p.swap_master_effects(0, 1);
+        assert_eq!(
+            p.mods[0].assigns[0].target,
+            ModTarget::MasterEffect { slot: 1 }
+        );
+        p.remove_master_effect(1); // slot 1（元の 0）を消す → そのアサインは外れ、3 は 2 に詰まる
+        assert_eq!(p.mods[0].assigns.len(), 1);
+        assert_eq!(
+            p.mods[0].assigns[0].target,
+            ModTarget::MasterEffect { slot: 2 }
+        );
+    }
 }

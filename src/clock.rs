@@ -6,16 +6,16 @@
 
 #![allow(dead_code)]
 
-use crate::types::LfoData;
+use crate::types::{LfoRate, LfoSettings, LfoSource, ModData, ModKind, Waveform};
 use std::time::Instant;
 
 // 1フレームぶんの拍の状態（UI と LFO が読む）
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BeatClock {
     pub bpm: f32,
-    pub beat: u8,          // 現在の拍 0〜3（表示は [1]〜[4]）
-    pub phase: f32,        // 拍の進み具合 0.0〜1.0
-    pub total_beats: f64,  // 起動してからの通算拍数（LFO の Beat 同期に使う）
+    pub beat: u8,           // 現在の拍 0〜3（表示は [1]〜[4]）
+    pub phase: f32,         // 拍の進み具合 0.0〜1.0
+    pub total_beats: f64,   // 起動してからの通算拍数（LFO の Beat 同期に使う）
     pub beat_changed: bool, // このフレームで拍が切り替わったか
 }
 
@@ -65,9 +65,167 @@ impl ClockEngine {
     }
 }
 
-// LFO 1本の今の値（-1.0〜1.0 ではなく 0.0〜1.0 で返す）
-pub fn lfo_value(lfo: &LfoData, clock: &BeatClock, time_sec: f32) -> f32 {
-    // TODO: Waveform × LfoRate で計算
-    let _ = (lfo, clock, time_sec);
-    0.0
+// ============================================================
+// LFO
+//   どの波形も「Phase / PW / Curve の3つのノブで作る1つの波」で計算する。
+//   1周（0.0〜1.0）の中に「山」を置く：
+//     山は PW の幅だけ立ち、その外は 0
+//     山の中の形は、まず直線の山（三角。Saw は頂点が終わり）を作り、Curve で形を変える
+//       Curve 0   … 鋭いとげ（頂点の近くで急に立ち上がる）
+//       Curve 50% … 三角（直線）
+//       Curve 75% … Sine（なめらか）
+//       Curve 100%… 四角（Pulse。山の間ずっと 1）
+//   リズムパターンは1周 = 1小節（16分 × 16）として、パターンの位置ごとに山を立てる
+//   （山の幅 PW は、次の音までの間のうちの割合）
+// ============================================================
+
+// Curve で直線の山の高さ y（0〜1）を曲げる
+fn shape_curve(y: f32, curve: f32) -> f32 {
+    let y = y.clamp(0.0, 1.0);
+    let c = curve.clamp(0.0, 1.0);
+    let raised_cos = |v: f32| (1.0 - (std::f32::consts::PI * v).cos()) * 0.5;
+    if c < 0.5 {
+        // とげ ← 三角：べき乗（Curve 0 で 8 乗）
+        let k = 1.0 + (0.5 - c) / 0.5 * 7.0;
+        y.powf(k)
+    } else if c < 0.75 {
+        // 三角 → Sine：直線と余弦の間を混ぜる
+        let t = (c - 0.5) / 0.25;
+        y + (raised_cos(y) - y) * t
+    } else {
+        // Sine → 四角：裾の余弦の部分を細くしていく（Curve 100% で段差）
+        let edge = (1.0 - c) / 0.25; // 1.0 = 全部が余弦、0.0 = 四角
+        if edge <= 1e-4 {
+            if y > 0.0 { 1.0 } else { 0.0 }
+        } else {
+            raised_cos((y / edge).min(1.0))
+        }
+    }
+}
+
+// 山1つ：u = 山の中の位置 0〜1、peak = 頂点の位置（三角 0.5、Saw 1.0）
+fn bump(u: f32, peak: f32, curve: f32) -> f32 {
+    let y = if u < peak {
+        u / peak.max(1e-6)
+    } else {
+        (1.0 - u) / (1.0 - peak).max(1e-6)
+    };
+    shape_curve(y, curve)
+}
+
+// 1周の中の位置 x（0〜1）での波の値
+pub fn wave_value(wave: Waveform, x: f32, pw: f32, curve: f32) -> f32 {
+    let x = x.rem_euclid(1.0);
+    let pw = pw.clamp(0.0, 1.0);
+    if pw <= 0.0 {
+        return 0.0;
+    }
+    let peak = if wave == Waveform::Saw { 1.0 } else { 0.5 };
+    match wave.rhythm() {
+        None => {
+            if x < pw {
+                bump(x / pw, peak, curve)
+            } else {
+                0.0
+            }
+        }
+        Some(steps) => {
+            // 今いる音（x より前で一番近い音）と、次の音までの間
+            let pos = x * 16.0;
+            let n = steps.len();
+            let i = steps
+                .iter()
+                .rposition(|&s| s as f32 <= pos)
+                .unwrap_or(n - 1);
+            let start = steps[i] as f32;
+            let next = if i + 1 < n {
+                steps[i + 1] as f32
+            } else {
+                steps[0] as f32 + 16.0
+            };
+            let since = if pos >= start {
+                pos - start
+            } else {
+                pos + 16.0 - start
+            };
+            let width = (next - start) * pw;
+            if since < width {
+                bump(since / width, peak, curve)
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+// LFO が1周のうち今どこにいるか 0.0〜1.0（Beat は拍に、Hz は時間に合わせる。Phase は含まない）
+pub fn lfo_position(lfo: &LfoSettings, clock: &BeatClock, time_sec: f32) -> f32 {
+    let cycles = match lfo.rate {
+        LfoRate::Beat(div) => clock.total_beats / div.beats() as f64,
+        LfoRate::Hz(hz) => time_sec as f64 * hz as f64,
+    };
+    cycles.rem_euclid(1.0) as f32
+}
+
+// 1周の中の位置 x（Phase を足す前）での LFO の値。波形の絵もこれで描く
+pub fn lfo_shape(lfo: &LfoSettings, x: f32) -> f32 {
+    let LfoSource::Wave(wave) = lfo.source else {
+        return 0.0; // Node（第2段階）
+    };
+    let pw = wave.fixed_pw().unwrap_or(lfo.pw);
+    let curve = wave.fixed_curve().unwrap_or(lfo.curve);
+    wave_value(wave, x + lfo.phase, pw, curve)
+}
+
+// LFO 1本の今の値（0.0〜1.0）
+pub fn lfo_value(lfo: &LfoSettings, clock: &BeatClock, time_sec: f32) -> f32 {
+    lfo_shape(lfo, lfo_position(lfo, clock, time_sec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    // プリセットの形：Tri / Sine / Saw / Pulse
+    #[test]
+    fn preset_shapes() {
+        let tri = |x| wave_value(Waveform::Tri, x, 1.0, 0.5);
+        assert!(
+            near(tri(0.0), 0.0)
+                && near(tri(0.25), 0.5)
+                && near(tri(0.5), 1.0)
+                && near(tri(0.75), 0.5)
+        );
+        let sine = |x| wave_value(Waveform::Sine, x, 1.0, 0.75);
+        for x in [0.0f32, 0.1, 0.3, 0.5, 0.8] {
+            let want = (1.0 - (2.0 * std::f32::consts::PI * x).cos()) * 0.5;
+            assert!(near(sine(x), want), "sine({x}) = {} != {want}", sine(x));
+        }
+        let saw = |x| wave_value(Waveform::Saw, x, 1.0, 0.5);
+        assert!(near(saw(0.25), 0.25) && near(saw(0.9), 0.9));
+        let pulse = |x| wave_value(Waveform::Pulse, x, 0.3, 1.0);
+        assert!(near(pulse(0.1), 1.0) && near(pulse(0.29), 1.0) && near(pulse(0.5), 0.0));
+    }
+
+    // リズム：音の位置で山が立ち、PW で幅が変わる
+    #[test]
+    fn rhythm_hits() {
+        // DnB の2つ目の音（16分の4つ目 = 0.25）の直後は山の中、音の間の終わりのほうは 0
+        let at = |x, pw| wave_value(Waveform::DnB, x, pw, 1.0);
+        assert!(near(at(0.25 + 0.01, 0.5), 1.0));
+        assert!(near(at(0.25 + 0.7 * 0.375, 0.5), 0.0)); // 4→10 の間の 70%（PW 50% の外）
+        assert!(near(at(0.25 + 0.7 * 0.375, 1.0), 1.0)); // PW 100% なら次の音まで 1
+    }
+}
+
+// Mod 1つの今の値 0.0〜1.0（マニュアルはつまみの値、LFO は波形）
+pub fn mod_value(m: &ModData, clock: &BeatClock, time_sec: f32) -> f32 {
+    match &m.kind {
+        ModKind::Manual { value } => value.clamp(0.0, 1.0),
+        ModKind::Lfo(lfo) => lfo_value(lfo, clock, time_sec),
+    }
 }

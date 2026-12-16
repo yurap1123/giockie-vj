@@ -38,18 +38,44 @@ BPMシークエンサーの状態
     tap 計測用時刻、現在の拍 0〜3（表示は [1]〜[4]）、拍の進み具合 0.0〜1.0。
     GiockieTestApp.beat: BeatClock { bpm, beat: u8, phase: f32, total_beats: f64, beat_changed: bool }　保存×
     tap 計測は GiockieTestApp.clock: ClockEngine が持つ（src/clock.rs）
-mod（LFO）の設定値
-    UIの許す限り追加可能。　Project.lfos: Vec<LfoData>　保存○
-    LfoData {
-        id: LfoId　　　　　　　　　 固有ID（別のLFOのHzを揺らす時に使う）
-        enabled: bool　　　　　　　 ON/OFF
-        source: LfoSource　　　　　 Wave(Waveform) 自波形 / Node（第2段階）
-        rate: LfoRate　　　　　　　 Beat(BeatDiv) / Hz(f32)
-        target: Option<ModTarget>　 モジュレーション先（未設定なら None）
-        depth: f32　　　　　　　　　強さ 0.0〜1.0
+mod の設定値（mod パネルの Mod1, Mod2 … のタブ）
+    [+] で追加、× で削除。新しいプロジェクトには Mod1（マニュアル）が1つある。
+    Project.mods: Vec<ModData>　保存○（古い project.json に無ければ空）
+    ModData {
+        id: ModId　　　　　　　　　 固有ID（別の LFO の Hz を揺らす時に使う。タブの並びが変わってもずれない）
+        kind: ModKind　　　　　　　 Manual { value: f32（0.0〜1.0。つまみで指定するマクロ） }
+        　　　　　　　　　　　　　　 / Lfo(LfoSettings)（波形で自動に揺らす。中身は次で作る。今は値 0）
+        assigns: Vec<ModAssign>　　 アサイン先（複数。同じ先は1つだけ）
     }
-    Waveform：Sine, Cos, Saw, Tri, PulseEarly(先上がり), PulseLate(あと上がり),
-              PulseMid(真ん中上がり), Jersey, Jesus, DnB
+    ModAssign { target: ModTarget, min: f32, max: f32 }
+        Mod の値 v のとき、アサイン先 = min + (max − min) × v（割合 0.0〜1.0。UI は % 表示）
+        min > max にすると逆向きに動く。初期値は 0%〜100%
+    効き方：範囲で上書き。毎フレーム、UI と合成の前に Project::apply_mods(…) が Active シーンとマスターに書き込む
+        （アサイン中のつまみは Mod の値に従う。手で動かしても次のフレームで戻る）
+        Mod の値は clock::mod_value(&ModData, &BeatClock, 秒)（マニュアル = value、LFO = lfo_value）
+    Listen（mod パネルのトグルボタン）：
+        押すと画面全体が薄いグレーになり、アサインできる場所が青く光る。クリックでその Mod にアサインして Listen 終了。
+        Esc か、もう一度 Listen を押すとやめる。GiockieTestApp.listen: Option<usize>（Listen 中の Mod の番号）保存×
+        アサインできる場所：A/B フェーダー、各トラックの Opacity、マスターOpacity、各トラックのブロックの列（ブロック切り替え）、
+        マスターエフェクトのノブ。ロック中のトラックは光らない
+        描くときに add_mod_spot(…) で場所を GiockieTestApp.mod_spots に集め、最後に listen_overlay が使う
+    マスターエフェクトを並べ替え・削除したら Project::swap_master_effects / remove_master_effect で
+        アサイン先の番号も付け替える（消したものへのアサインは外れる）
+    LfoSettings { source: LfoSource, rate: LfoRate, phase: f32, pw: f32, curve: f32 }（ノブはどれも 0.0〜1.0）
+        どの波形も「Phase / PW / Curve の3つのノブで作る1つの波」。波形はそのプリセットで、動かせないノブは固定値
+          Sine  … Phase（PW 100%・Curve 75%）        Tri   … Phase（PW 100%・Curve 50%）
+          Saw   … Phase, Curve（PW 100%・頂点が終わり） Pulse … Phase, PW（Curve 100%）
+          Jersey / Jesus / DnB … Phase, PW, Curve
+        Phase：始まる位置のずらし（1周ぶん）
+        PW　 ：山の幅。普通の波は1周のうちの割合、リズムは次の音までの間のうちの割合
+        Curve：山の形。0 = 鋭いとげ、50% = 三角、75% = Sine、100% = 四角（Pulse）
+        リズムは 1周 = 1小節（16分 × 16）。音の位置（Waveform::rhythm()、16分の何番目か）：
+          Jersey 0, 4, 8, 11, 14（タン、タン、タッタッタッ）
+          Jesus  0, 3, 4, 6, 9, 10, 12（7つ打ち。1始まりで 1, 4, 5, 7, 10, 11, 13）
+          DnB    0, 4, 10, 12（キック、スネア、キック、スネア）
+        速さ rate：Beat(BeatDiv) = 何拍で1周（拍に同期）/ Hz(f32)（0.01〜20Hz）
+        計算：clock::lfo_value(&LfoSettings, &BeatClock, 秒) → clock::wave_value(波形, 位置, pw, curve)
+    Waveform：Sine, Tri, Saw, Pulse, Jersey, Jesus, DnB
     BeatDiv ：Quarter(1/4), Half(1/2), One(1), Two(2), Four(4), Eight(8)
     ModTarget：
         Crossfader　　　　　　　　　　　　　　 A/B スライダー
@@ -59,7 +85,7 @@ mod（LFO）の設定値
         MasterEffect { slot }　　　　　　　　　マスターエフェクトのノブ
         TrackEffect { deck, track, slot, knob }トラックエフェクトのパラメーター（第2段階）
         　　　　　　　　　　　　　　　　　　　 knob = パラメーターの番号。params.len() と同じ番号なら MIX
-        LfoHz(LfoId)　　　　　　　　　　　　　 別の LFO の Hz の値
+        LfoHz(ModId)　　　　　　　　　　　　　 別の LFO の Hz の値
         ※トラック系は Active シーンのトラックを指す。追加予定のものはここに足す
 作業フォルダのパス
     ZIPを展開した AppData\Local\...\workspace の場所（/hap/ の親フォルダ）。

@@ -64,7 +64,12 @@ pub struct GiockieTestApp {
     pub settings: AppSettings,             // 環境設定（TODO: settings.json から読む。今は初期値）
     pub settings_open: bool,               // 設定ウィンドウを開いているか
     pub settings_tab: SettingsTab,         // 設定ウィンドウのどのタブを見ているか
-    pub renderer: Option<VjRenderer>,      // GPU 合成（wgpu が使えないときは None で、出力は空）
+    // ---- mod ----
+    pub mod_tab: usize,        // mod パネルで開いているタブ（Mod1 = 0）
+    pub listen: Option<usize>, // Listen 中の Mod の番号（None = Listen していない）
+    pub mod_spots: Vec<(egui::Rect, ModTarget)>, // このフレームで描いた「アサインできる場所」
+    pub listen_button: Option<egui::Rect>, // Listen ボタンの場所（Listen 中も押せるように）
+    pub renderer: Option<VjRenderer>, // GPU 合成（wgpu が使えないときは None で、出力は空）
     pub outputs: RenderOutputs,
     pub status_text: String,
     // D&D の取り込み（別スレッド）の結果受け取り口と、処理中の件数
@@ -131,6 +136,10 @@ impl Default for GiockieTestApp {
             settings: AppSettings::default(),
             settings_open: false,
             settings_tab: SettingsTab::Environment,
+            mod_tab: 0,
+            listen: None,
+            mod_spots: Vec::new(),
+            listen_button: None,
             renderer: None,
             outputs: RenderOutputs::default(),
             status_text: ffmpeg_status,
@@ -218,6 +227,181 @@ fn stepper(ui: &mut egui::Ui, label: &str, value: &mut u8, min: u8, max: u8) {
     ui.label(value.to_string());
     if ui.small_button("+").clicked() && *value < max {
         *value += 1;
+    }
+}
+
+// LFO の設定：[波形▼][速さ▼] と、その波形で動かせるノブ（Phase / PW / Curve）、波形の絵
+//   pos = 1周のうち今どこにいるか（波形の絵の上の点）
+fn lfo_controls(ui: &mut egui::Ui, lfo: &mut LfoSettings, pos: f32) {
+    const DIVS: [(BeatDiv, &str); 6] = [
+        (BeatDiv::Quarter, "1/4拍"),
+        (BeatDiv::Half, "1/2拍"),
+        (BeatDiv::One, "1拍"),
+        (BeatDiv::Two, "2拍"),
+        (BeatDiv::Four, "4拍"),
+        (BeatDiv::Eight, "8拍"),
+    ];
+    let wave = match lfo.source {
+        LfoSource::Wave(w) => w,
+        LfoSource::Node => Waveform::Sine,
+    };
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("lfo_wave")
+            .width(62.0)
+            .selected_text(wave.name())
+            .show_ui(ui, |ui| {
+                for w in ALL_WAVEFORMS {
+                    if ui.selectable_label(w == wave, w.name()).clicked() {
+                        lfo.source = LfoSource::Wave(w);
+                    }
+                }
+            });
+        // 速さ：Beat（拍に同期）か Hz
+        let rate_text = match lfo.rate {
+            LfoRate::Beat(d) => DIVS
+                .iter()
+                .find(|(x, _)| *x == d)
+                .map(|(_, s)| *s)
+                .unwrap_or("?")
+                .to_owned(),
+            LfoRate::Hz(_) => "Hz".to_owned(),
+        };
+        egui::ComboBox::from_id_salt("lfo_rate")
+            .width(56.0)
+            .selected_text(rate_text)
+            .show_ui(ui, |ui| {
+                for (d, s) in DIVS {
+                    if ui
+                        .selectable_label(lfo.rate == LfoRate::Beat(d), s)
+                        .clicked()
+                    {
+                        lfo.rate = LfoRate::Beat(d);
+                    }
+                }
+                if ui
+                    .selectable_label(matches!(lfo.rate, LfoRate::Hz(_)), "Hz")
+                    .clicked()
+                    && !matches!(lfo.rate, LfoRate::Hz(_))
+                {
+                    lfo.rate = LfoRate::Hz(1.0);
+                }
+            });
+        if let LfoRate::Hz(hz) = &mut lfo.rate {
+            ui.add_sized(
+                [62.0, 18.0],
+                egui::DragValue::new(hz)
+                    .range(0.01..=20.0)
+                    .speed(0.01)
+                    .suffix("Hz"),
+            );
+        }
+    });
+
+    let knobs = wave.knobs();
+    // 数字は幅を固定した欄に出す（「5%」→「100%」で横幅が変わらないように）
+    let knob = |ui: &mut egui::Ui, label: &str, v: &mut f32, hover: &str| {
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [40.0, 16.0],
+                egui::Label::new(egui::RichText::new(label).small()),
+            );
+            ui.spacing_mut().slider_width = 100.0;
+            ui.add(egui::Slider::new(v, 0.0..=1.0).show_value(false))
+                .on_hover_text(hover);
+            ui.add_sized(
+                [34.0, 16.0],
+                egui::Label::new(
+                    egui::RichText::new(format!("{:.0}%", *v * 100.0))
+                        .small()
+                        .monospace(),
+                ),
+            );
+        });
+    };
+    if knobs.phase {
+        knob(ui, "Phase", &mut lfo.phase, "始まる位置のずらし（1周ぶん）");
+    }
+    if knobs.pw {
+        knob(
+            ui,
+            "PW",
+            &mut lfo.pw,
+            "山の幅（リズムは次の音までの間のうちの割合）",
+        );
+    }
+    if knobs.curve {
+        knob(
+            ui,
+            "Curve",
+            &mut lfo.curve,
+            "山の形：0 = とげ、50% = 三角、75% = なめらか、100% = 四角",
+        );
+    }
+
+    lfo_graph(ui, lfo, pos);
+}
+
+// 波形の絵（1周ぶん）：線の下を上が明るいグラデーションで塗り、今の位置に点を出す
+fn lfo_graph(ui: &mut egui::Ui, lfo: &LfoSettings, pos: f32) {
+    const LINE: egui::Color32 = egui::Color32::from_rgb(110, 165, 255);
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect.expand(4.0)); // 点がはみ出しても切れないよう少し広く
+    painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(30, 30, 34));
+
+    let area = rect.shrink2(egui::vec2(2.0, 4.0));
+    let to_screen = |x: f32, y: f32| {
+        egui::pos2(
+            area.left() + x * area.width(),
+            area.bottom() - y * area.height(),
+        )
+    };
+    let n = (area.width() as usize).clamp(32, 400);
+    let pts: Vec<egui::Pos2> = (0..=n)
+        .map(|i| {
+            let x = i as f32 / n as f32;
+            to_screen(x, crate::clock::lfo_shape(lfo, x))
+        })
+        .collect();
+
+    // 線の下の塗り（上ほど明るい）
+    let top_col = egui::Color32::from_rgba_unmultiplied(80, 110, 170, 150);
+    let bottom_col = egui::Color32::from_rgba_unmultiplied(40, 46, 60, 120);
+    let mut mesh = egui::Mesh::default();
+    for p in &pts {
+        let t = ((area.bottom() - p.y) / area.height()).clamp(0.0, 1.0);
+        let i = mesh.vertices.len() as u32;
+        mesh.colored_vertex(*p, bottom_col.lerp_to_gamma(top_col, t));
+        mesh.colored_vertex(egui::pos2(p.x, area.bottom()), bottom_col);
+        if i >= 2 {
+            mesh.add_triangle(i - 2, i - 1, i);
+            mesh.add_triangle(i - 1, i + 1, i);
+        }
+    }
+    painter.add(mesh);
+    // 底の線と波形の線
+    painter.line_segment(
+        [area.left_bottom(), area.right_bottom()],
+        egui::Stroke::new(1.0, egui::Color32::from_gray(70)),
+    );
+    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, LINE)));
+
+    // 今の位置の点
+    let p = to_screen(pos, crate::clock::lfo_shape(lfo, pos));
+    painter.circle_filled(p, 4.0, LINE);
+    painter.circle_stroke(p, 4.0, egui::Stroke::new(1.0, egui::Color32::WHITE));
+}
+
+// Mod の Listen 中にハイライトする「アサインできる場所」を覚えておく（見えている部分だけ）
+fn add_mod_spot(
+    spots: &mut Vec<(egui::Rect, ModTarget)>,
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    target: ModTarget,
+) {
+    let r = rect.intersect(ui.clip_rect());
+    if r.is_positive() {
+        spots.push((r, target));
     }
 }
 
@@ -478,8 +662,9 @@ impl GiockieTestApp {
                 ui.label("出力");
                 monitor(ui, egui::vec2(320.0, 180.0), self.outputs.main, "Main");
                 // マスターOpacity（トラックと同じ見た目の横フェーダー。上段の高さに収まる細さ）
-                opacity_bar(ui, &mut self.project.master_opacity, 320.0, 10.0)
+                let r = opacity_bar(ui, &mut self.project.master_opacity, 320.0, 10.0)
                     .on_hover_text("マスターOpacity（Main を黒に向かって下げる）");
+                add_mod_spot(&mut self.mod_spots, ui, r.rect, ModTarget::MasterOpacity);
             });
             // A出力 / B出力
             ui.vertical(|ui| {
@@ -517,10 +702,12 @@ impl GiockieTestApp {
                 .id_salt("effects")
                 .max_height(TOP_HEIGHT - 30.0)
                 .show(ui, |ui| {
-                    for fx in &mut self.project.master_effects {
+                    for (slot, fx) in self.project.master_effects.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
                             ui.add_sized([90.0, 18.0], egui::Label::new(fx.name.as_str()));
-                            ui.add(egui::Slider::new(&mut fx.knob, 0..=255));
+                            let r = ui.add(egui::Slider::new(&mut fx.knob, 0..=255));
+                            let target = ModTarget::MasterEffect { slot: slot as u8 };
+                            add_mod_spot(&mut self.mod_spots, ui, r.rect, target);
                             // 数字の右：オン／オフ（オフでもノブの値は残る）
                             //   大きさは ON / OFF どちらでも同じ（「OFF」が入る幅に固定）
                             let (text, fill, fg) = if fx.enabled {
@@ -528,9 +715,11 @@ impl GiockieTestApp {
                             } else {
                                 ("OFF", C_BTN, egui::Color32::from_gray(140))
                             };
-                            let btn = egui::Button::new(egui::RichText::new(text).size(12.0).color(fg).strong())
-                                .fill(fill)
-                                .corner_radius(4.0);
+                            let btn = egui::Button::new(
+                                egui::RichText::new(text).size(12.0).color(fg).strong(),
+                            )
+                            .fill(fill)
+                            .corner_radius(4.0);
                             if ui
                                 .add_sized([38.0, 22.0], btn)
                                 .on_hover_text("マスターエフェクトのオン／オフ")
@@ -544,51 +733,262 @@ impl GiockieTestApp {
         });
     }
 
-    // mod：LFO 一覧
+    // mod：Mod1, Mod2 … をタブで切り替え。1つの Mod = 種類（LFO / マニュアル）＋ Listen ＋ アサイン先の一覧
     fn mod_panel(&mut self, ui: &mut egui::Ui) {
         ui.vertical(|ui| {
             ui.set_width(200.0);
+
+            // ---- タブ：Mod1 Mod2 … [+] ----
             ui.horizontal(|ui| {
-                ui.strong("mod");
-                if ui.small_button("+ LFO").clicked() {
-                    let id = LfoId(self.project.lfos.iter().map(|l| l.id.0).max().unwrap_or(0) + 1);
-                    self.project.lfos.push(LfoData {
-                        id,
-                        enabled: true,
-                        source: LfoSource::Wave(Waveform::Sine),
-                        rate: LfoRate::Beat(BeatDiv::One),
-                        target: None,
-                        depth: 1.0,
-                    });
-                }
-            });
-            egui::ScrollArea::vertical()
-                .id_salt("lfos")
-                .max_height(TOP_HEIGHT - 30.0)
-                .show(ui, |ui| {
-                    if self.project.lfos.is_empty() {
-                        ui.weak("（LFO なし）");
-                    }
-                    let mut remove = None;
-                    for (i, lfo) in self.project.lfos.iter_mut().enumerate() {
+                let add_w = 22.0;
+                egui::ScrollArea::horizontal()
+                    .id_salt("mod_tabs")
+                    .max_width(ui.available_width() - add_w)
+                    .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut lfo.enabled, "");
-                            let target = match lfo.target {
-                                None => "未設定".to_owned(),
-                                Some(t) => format!("{t:?}"),
-                            };
-                            ui.label(target);
-                            if ui.small_button("×").clicked() {
-                                remove = Some(i);
+                            // タブは間をあけず、角張った形で並べる
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for i in 0..self.project.mods.len() {
+                                let on = self.mod_tab == i;
+                                let (fill, fg) = if on {
+                                    (egui::Color32::from_rgb(0, 92, 128), egui::Color32::WHITE)
+                                } else {
+                                    (C_BTN, egui::Color32::from_gray(170))
+                                };
+                                let tab = egui::Button::new(egui::RichText::new(format!("Mod{}", i + 1)).color(fg))
+                                    .fill(fill)
+                                    .corner_radius(0.0)
+                                    .stroke(egui::Stroke::new(1.0, C_CARD_LINE));
+                                if ui.add(tab).clicked() {
+                                    self.mod_tab = i;
+                                }
                             }
                         });
-                        ui.add(egui::Slider::new(&mut lfo.depth, 0.0..=1.0).text("depth"));
-                    }
-                    if let Some(i) = remove {
-                        self.project.lfos.remove(i);
+                    });
+                if ui.small_button("+").on_hover_text("Mod を足す").clicked() {
+                    let id = ModId(self.project.mods.iter().map(|m| m.id.0).max().unwrap_or(0) + 1);
+                    self.project.mods.push(ModData::new_manual(id));
+                    self.mod_tab = self.project.mods.len() - 1;
+                }
+            });
+
+            if self.project.mods.is_empty() {
+                ui.weak("（Mod なし。+ で足す）");
+                return;
+            }
+            self.mod_tab = self.mod_tab.min(self.project.mods.len() - 1);
+            let mi = self.mod_tab;
+            let labels: Vec<String> = self.project.mods[mi]
+                .assigns
+                .iter()
+                .map(|a| mod_target_label(&a.target, &self.project.master_effects))
+                .collect();
+            let mut delete_mod = false;
+            let time = ui.input(|i| i.time) as f32;
+
+            // タブの下は全部まとめて縦にスクロールできる（上段の高さに収まらないとき）
+            let mut remove_assign = None;
+            egui::ScrollArea::vertical()
+                .id_salt(("mod_body", mi))
+                .max_height(TOP_HEIGHT - 44.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+            // ---- 種類・Listen・削除 ----
+            ui.horizontal(|ui| {
+                let m = &mut self.project.mods[mi];
+                let is_lfo = matches!(m.kind, ModKind::Lfo(_));
+                egui::ComboBox::from_id_salt("mod_kind")
+                    .width(80.0)
+                    .selected_text(if is_lfo { "LFO" } else { "マニュアル" })
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(!is_lfo, "マニュアル").clicked() && is_lfo {
+                            m.kind = ModKind::Manual { value: 0.0 };
+                        }
+                        if ui.selectable_label(is_lfo, "LFO").clicked() && !is_lfo {
+                            m.kind = ModKind::Lfo(LfoSettings::default());
+                        }
+                    });
+
+                // Listen（トグル）：押すと画面がグレーになり、アサインできる所をクリックで登録
+                let listening = self.listen == Some(mi);
+                let (fill, fg) = if listening {
+                    (C_ACTIVE, egui::Color32::BLACK)
+                } else {
+                    (C_BTN, egui::Color32::from_gray(200))
+                };
+                let btn = egui::Button::new(egui::RichText::new("Listen").size(12.0).color(fg).strong())
+                    .fill(fill)
+                    .corner_radius(4.0);
+                let r = ui.add_sized([56.0, 20.0], btn).on_hover_text(
+                    "押すとアサインできる場所が光る。クリックでアサイン（Esc かもう一度押すとやめる）",
+                );
+                self.listen_button = Some(r.rect);
+                if r.clicked() {
+                    self.listen = if listening { None } else { Some(mi) };
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").on_hover_text("この Mod を消す").clicked() {
+                        delete_mod = true;
                     }
                 });
+            });
+
+            // ---- 値 ----
+            match &mut self.project.mods[mi].kind {
+                ModKind::Manual { value } => {
+                    ui.add(egui::Slider::new(value, 0.0..=1.0).show_value(true).text("値"));
+                }
+                ModKind::Lfo(lfo) => {
+                    let pos = crate::clock::lfo_position(lfo, &self.beat, time);
+                    lfo_controls(ui, lfo, pos);
+                }
+            }
+
+            // ---- アサイン先の一覧：名前 / 最小〜最大 / × ----
+            ui.vertical(|ui| {
+                    if labels.is_empty() {
+                        ui.weak("アサインなし（Listen → クリックで追加）");
+                    }
+                    let pct = |v: f64, _: std::ops::RangeInclusive<usize>| format!("{:.0}%", v * 100.0);
+                    let parse = |s: &str| s.trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0);
+                    for (k, a) in self.project.mods[mi].assigns.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([62.0, 18.0], egui::Label::new(labels[k].as_str()).truncate())
+                                .on_hover_text(labels[k].as_str());
+                            // 幅を固定（「0%」→「100%」で横幅が変わらないように）
+                            ui.add_sized(
+                                [40.0, 18.0],
+                                egui::DragValue::new(&mut a.min)
+                                    .range(0.0..=1.0)
+                                    .speed(0.005)
+                                    .custom_formatter(pct)
+                                    .custom_parser(parse),
+                            )
+                            .on_hover_text("Mod の値が 0 のとき");
+                            ui.label("〜");
+                            ui.add_sized(
+                                [40.0, 18.0],
+                                egui::DragValue::new(&mut a.max)
+                                    .range(0.0..=1.0)
+                                    .speed(0.005)
+                                    .custom_formatter(pct)
+                                    .custom_parser(parse),
+                            )
+                            .on_hover_text("Mod の値が 1 のとき");
+                            if ui.small_button("×").on_hover_text("アサインを外す").clicked() {
+                                remove_assign = Some(k);
+                            }
+                        });
+                    }
+                });
+                });
+            if let Some(k) = remove_assign {
+                self.project.mods[mi].assigns.remove(k);
+            }
+            if delete_mod {
+                self.project.mods.remove(mi);
+                self.listen = None;
+                self.mod_tab = mi.saturating_sub(1);
+            }
         });
+    }
+
+    // Listen 中：画面全体を薄いグレーにして、アサインできる場所を光らせる。クリックでアサインして終了
+    fn listen_overlay(&mut self, ctx: &egui::Context) {
+        let Some(mi) = self.listen else { return };
+        if mi >= self.project.mods.len() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.listen = None;
+            return;
+        }
+        let screen = ctx.content_rect();
+        let spots = std::mem::take(&mut self.mod_spots);
+        let listen_btn = self.listen_button;
+        let mut clicked_target = None;
+        let mut cancel = false;
+        egui::Area::new(egui::Id::NULL.with("mod_listen_overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                let painter = ui.painter();
+                painter.rect_filled(
+                    rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(70, 70, 76, 150),
+                );
+                let hover = resp.hover_pos();
+                // 小さいものを優先（重なっていたら後に描いた方 = 手前）
+                let hit = |p: egui::Pos2| {
+                    spots
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| r.contains(p))
+                        .map(|(r, t)| (*r, *t))
+                };
+                let hovered = hover.and_then(hit);
+                for (r, _) in &spots {
+                    let on = hovered.is_some_and(|(hr, _)| hr == *r);
+                    let alpha = if on { 110 } else { 45 };
+                    painter.rect_filled(
+                        r.expand(2.0),
+                        4.0,
+                        egui::Color32::from_rgba_unmultiplied(120, 180, 255, alpha),
+                    );
+                    painter.rect_stroke(
+                        r.expand(2.0),
+                        4.0,
+                        egui::Stroke::new(if on { 2.5 } else { 1.5 }, C_SELECT),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                if let Some(b) = listen_btn {
+                    painter.rect_stroke(
+                        b.expand(2.0),
+                        4.0,
+                        egui::Stroke::new(2.0, C_ACTIVE),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                // 案内
+                let msg = format!(
+                    "Mod{} の Listen 中：光っている所をクリックでアサイン（Esc でやめる）",
+                    mi + 1
+                );
+                let pos = egui::pos2(rect.center().x, rect.bottom() - 40.0);
+                let galley = painter.layout_no_wrap(
+                    msg,
+                    egui::FontId::proportional(15.0),
+                    egui::Color32::WHITE,
+                );
+                let bg = egui::Rect::from_center_size(pos, galley.size() + egui::vec2(24.0, 12.0));
+                painter.rect_filled(bg, 6.0, egui::Color32::from_black_alpha(200));
+                painter.galley(
+                    bg.center() - galley.size() / 2.0,
+                    galley,
+                    egui::Color32::WHITE,
+                );
+
+                if hovered.is_some() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked()
+                    && let Some(p) = resp.interact_pointer_pos()
+                {
+                    if listen_btn.is_some_and(|b| b.contains(p)) {
+                        cancel = true;
+                    } else if let Some((_, t)) = hit(p) {
+                        clicked_target = Some(t);
+                    }
+                }
+            });
+        if cancel {
+            self.listen = None;
+        }
+        if let Some(t) = clicked_target {
+            self.project.mods[mi].add_assign(t);
+            self.listen = None; // アサインしたら Listen 終了
+        }
     }
 
     // そざい setting：選択中のブロックの個別設定
@@ -866,16 +1266,15 @@ impl GiockieTestApp {
                 let cf = &mut self.project.scenes[idx].crossfader;
                 let mut v = 255 - *cf;
                 ui.spacing_mut().slider_width = (height - 60.0).max(80.0);
-                if ui
-                    .add(
-                        egui::Slider::new(&mut v, 0..=255)
-                            .vertical()
-                            .show_value(false),
-                    )
-                    .changed()
-                {
+                let r = ui.add(
+                    egui::Slider::new(&mut v, 0..=255)
+                        .vertical()
+                        .show_value(false),
+                );
+                if r.changed() {
                     *cf = 255 - v;
                 }
+                add_mod_spot(&mut self.mod_spots, ui, r.rect, ModTarget::Crossfader);
                 ui.strong("B");
             });
         });
@@ -1083,6 +1482,8 @@ impl GiockieTestApp {
         let mut select_track = false;
         let mut select_slot = None;
         let mut set_asset: Option<(usize, Option<AssetId>)> = None;
+        let mut spots: Vec<(egui::Rect, ModTarget)> = Vec::new(); // Mod のアサインできる場所
+        let mut blocks_rect = egui::Rect::NOTHING;
 
         let row = ui.horizontal_top(|ui| {
             if !visible || dragging_me {
@@ -1223,7 +1624,14 @@ impl GiockieTestApp {
 
                         // 2段目：Opacity
                         ui.add_enabled_ui(!locked, |ui| {
-                            opacity_bar(ui, &mut track.opacity, ui.available_width(), BTN);
+                            let r = opacity_bar(ui, &mut track.opacity, ui.available_width(), BTN);
+                            if !locked {
+                                let target = ModTarget::TrackOpacity {
+                                    deck: side,
+                                    track: t as u8,
+                                };
+                                add_mod_spot(&mut spots, ui, r.rect, target);
+                            }
                         });
 
                         // 3段目：blend / 鍵
@@ -1274,6 +1682,7 @@ impl GiockieTestApp {
                     egui::Sense::click()
                 };
                 let (rect, r) = ui.allocate_exact_size(BLOCK_SIZE, sense);
+                blocks_rect = blocks_rect.union(rect);
                 let is_active = active_slot == Some(s);
                 let is_sel = is_sel_track && self.ui_sel.selected_slot as usize == s;
                 let hovering_drop = !locked && r.dnd_hover_payload::<AssetId>().is_some();
@@ -1334,7 +1743,20 @@ impl GiockieTestApp {
                     select_slot = Some(s);
                 }
             }
+            // ブロックの列全体 = ブロック切り替えのアサイン先
+            if !locked && blocks_rect.is_positive() {
+                add_mod_spot(
+                    &mut spots,
+                    ui,
+                    blocks_rect,
+                    ModTarget::TrackBlock {
+                        deck: side,
+                        track: t as u8,
+                    },
+                );
+            }
         });
+        self.mod_spots.extend(spots);
 
         let track = &mut self.project.scenes[idx].deck_mut(side).tracks[t];
         if let Some((s, a)) = set_asset {
@@ -1776,14 +2198,13 @@ impl GiockieTestApp {
                     ui.end_row();
                 }
             });
+        // 並べ替え・削除は Mod のアサイン先（マスターエフェクトの番号）も一緒に付け替える
         match action {
-            Some((i, 0)) => {
-                list.remove(i);
-            }
-            Some((i, d)) => list.swap(i, (i as i32 + d) as usize),
+            Some((i, 0)) => self.project.remove_master_effect(i),
+            Some((i, d)) => self.project.swap_master_effects(i, (i as i32 + d) as usize),
             None => {}
         }
-        if list.is_empty() {
+        if self.project.master_effects.is_empty() {
             ui.weak("（マスターエフェクトなし）");
         }
         ui.add_space(6.0);
@@ -1851,6 +2272,11 @@ impl eframe::App for GiockieTestApp {
         // ---- 毎フレームの更新（各チームのスタブを呼ぶだけ） ----
         let dt = ctx.input(|i| i.stable_dt);
         self.beat = self.clock.update(self.project.bpm, dt);
+        // Mod の値をアサイン先に書き込む（UI と合成の両方がこの値を使う）
+        let (beat, time) = (self.beat, ctx.input(|i| i.time) as f32);
+        self.project
+            .apply_mods(|m| crate::clock::mod_value(m, &beat, time));
+        self.mod_spots.clear();
         self.poll_standby();
         self.handle_file_drop(&ctx);
         self.handle_shortcuts(&ctx);
@@ -1890,5 +2316,8 @@ impl eframe::App for GiockieTestApp {
                 ui.centered_and_justified(|ui| ui.heading("ノードエディター（第2段階）"));
             }
         });
+
+        // 全部描いた後（アサインできる場所が出そろってから）
+        self.listen_overlay(&ctx);
     }
 }
