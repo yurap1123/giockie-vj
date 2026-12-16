@@ -488,6 +488,12 @@ pub struct MasterEffect {
     pub params: Vec<u8>,         // パラメーターの固定値 0〜255
     pub knob_mode: MasterKnob,   // 1ノブが何を動かすか
     pub knob: u8,                // ノブの値 0〜255
+    #[serde(default = "default_true")] // 古い project.json（この項目が無い）はオン扱い
+    pub enabled: bool,           // オン／オフ（オフなら合成で飛ばす。ノブの値は残る）
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl MasterEffect {
@@ -498,6 +504,7 @@ impl MasterEffect {
             params: p.params.clone(),
             knob_mode: p.master_knob,
             knob: 0,
+            enabled: true,
         }
     }
 

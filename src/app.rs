@@ -521,6 +521,23 @@ impl GiockieTestApp {
                         ui.horizontal(|ui| {
                             ui.add_sized([90.0, 18.0], egui::Label::new(fx.name.as_str()));
                             ui.add(egui::Slider::new(&mut fx.knob, 0..=255));
+                            // 数字の右：オン／オフ（オフでもノブの値は残る）
+                            //   大きさは ON / OFF どちらでも同じ（「OFF」が入る幅に固定）
+                            let (text, fill, fg) = if fx.enabled {
+                                ("ON", C_ACTIVE, egui::Color32::BLACK)
+                            } else {
+                                ("OFF", C_BTN, egui::Color32::from_gray(140))
+                            };
+                            let btn = egui::Button::new(egui::RichText::new(text).size(12.0).color(fg).strong())
+                                .fill(fill)
+                                .corner_radius(4.0);
+                            if ui
+                                .add_sized([38.0, 22.0], btn)
+                                .on_hover_text("マスターエフェクトのオン／オフ")
+                                .clicked()
+                            {
+                                fx.enabled = !fx.enabled;
+                            }
                         });
                     }
                 });

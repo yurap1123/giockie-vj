@@ -101,7 +101,9 @@ mod（LFO）の設定値
     スロット順に並ぶ。常にワンノブ。　Project.master_effects: Vec<MasterEffect>　保存○
     設定画面でプリセットから作る（MasterEffect::from_preset）。プロジェクトにはプリセットの中身を写して保存
     （別の PC で開いても同じ絵になる。元のプリセットを後で変えても、作ったマスターエフェクトは変わらない）
-    MasterEffect { name, effect: EffectKind, params: Vec<u8>, knob_mode: MasterKnob, knob: u8（0〜255） }
+    MasterEffect { name, effect: EffectKind, params: Vec<u8>, knob_mode: MasterKnob, knob: u8（0〜255）, enabled: bool }
+    enabled：オン／オフ（Efect パネルの数字の右の ON/OFF ボタン）。オフなら合成で飛ばす。ノブの値は残る。
+             保存○（古い project.json でこの項目が無ければオン扱い）。新しく作ったときはオン
     1ノブが動かすもの（knob_mode）：
       MasterKnob::Mix      … 原画とエフェクト後の混ぜ具合（パラメーターは固定値のまま）
       MasterKnob::Param(i) … MIX 100% で、パラメーター i だけを min〜max で動かす

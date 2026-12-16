@@ -7,7 +7,7 @@
 //   ② Deck ごとに、透明の土台へ トラック8 → … → トラック1 の順で BlendPass で重ねる
 //      （置き方 Transform2D・BlendMode・Opacity はトラック／ブロックの値。動画の無いトラックは飛ばす）
 //   ③ A・B を黒の上に置いて A出力・B出力にする
-//   ④ A と B を CrossfadePass で混ぜる → マスターエフェクト（MIX 0 のものは飛ばす）
+//   ④ A と B を CrossfadePass で混ぜる → マスターエフェクト（オフ・MIX 0 のものは飛ばす）
 //      → 黒の上にマスターOpacity で重ねる → Main
 // 合成用のテクスチャはすべて出力解像度（AppSettings の output_width × output_height）。
 
@@ -221,7 +221,7 @@ impl VjRenderer {
         let (a, b) = (&self.decks[0].work[result[0]], &self.decks[1].work[result[1]]);
         self.crossfade.run(&device, &queue, &mut enc, a, b, &self.master_work[0], x);
         let mut cur = 0;
-        for me in input.master_effects {
+        for me in input.master_effects.iter().filter(|me| me.enabled) {
             let (mix, params) = me.resolve();
             if mix <= 0.0 {
                 continue; // MIX 0 は原画のままなので飛ばす
