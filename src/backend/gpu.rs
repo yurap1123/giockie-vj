@@ -623,6 +623,385 @@ impl EffectPass {
 }
 
 // ============================================================
+// GeneratorPass：入力0 → 出力1（ISF / Shadertoy のシェーダー1本。素材パレットの [FX]）
+//   シェーダーは isf.rs で GLSL 450 に変換して naga で読んだもの（isf::compile）
+//   バインディング：0 = uniform（isf::pack_uniforms の並び）、1 = サンプラー、2.. = 映像入力（今は黒）
+//   1フレームで同じシェーダーを何本のトラックで使ってもよい（uniform は呼ぶたびに別の場所に書く）
+// ============================================================
+
+const GEN_UNIFORM_SLOTS: u64 = 16; // 1フレームに同じシェーダーを描ける回数の上限
+
+pub struct GeneratorPass {
+    label: String,
+    pub info: crate::backend::isf::ShaderInfo,
+    pipeline: wgpu::RenderPipeline,
+    bind_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniforms: wgpu::Buffer,
+    cursor: u64,
+    black: GpuTexture, // 映像入力の代わり（1×1 の黒）
+}
+
+impl GeneratorPass {
+    // 変換済みのシェーダーから描く準備をする。GPU 側で通らなかった時はエラーの文章（アプリは落とさない）
+    pub fn new(device: &wgpu::Device, label: &str, shader: crate::backend::isf::CompiledShader) -> Result<Self, String> {
+        use crate::backend::isf::UNIFORM_BYTES;
+        let crate::backend::isf::CompiledShader { info, module } = shader;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("generator_vs"),
+            source: wgpu::ShaderSource::Wgsl(VERTEX_WGSL.into()),
+        });
+        let fragment = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
+        });
+
+        let mut entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ];
+        for i in 0..info.image_inputs {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 2 + i as u32,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            });
+        }
+        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(&bind_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &vertex,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &fragment,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: TEX_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            return Err(format!("GPU でシェーダーを作れませんでした:\n{e}"));
+        }
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some(label),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: UNIFORM_BYTES as u64 * GEN_UNIFORM_SLOTS,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Ok(Self {
+            label: label.to_owned(),
+            info,
+            pipeline,
+            bind_layout,
+            sampler,
+            uniforms,
+            cursor: 0,
+            black: GpuTexture::new(device, 1, 1, "generator_black"),
+        })
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.cursor = 0;
+    }
+
+    // out に描く（out の大きさ = RENDERSIZE）。values は INPUTS と同じ順の値（空なら DEFAULT）
+    //   timer … 描画時間を測る時だけ GpuTimer::writes() を渡す（測らない時は None）
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        out: &GpuTexture,
+        frame: &crate::backend::isf::FrameValues,
+        values: &[[f32; 4]],
+        timer: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        use crate::backend::isf::{UNIFORM_BYTES, pack_uniforms};
+        let mut frame = *frame;
+        frame.width = out.width as f32;
+        frame.height = out.height as f32;
+        if self.cursor >= GEN_UNIFORM_SLOTS {
+            self.cursor = 0; // 上限を超えたら使い回す（同じフレームの前の呼び出しの値が上書きされる）
+        }
+        let offset = self.cursor * UNIFORM_BYTES as u64;
+        self.cursor += 1;
+        queue.write_buffer(&self.uniforms, offset, &pack_uniforms(&self.info, &frame, values));
+
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &self.uniforms,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(UNIFORM_BYTES as u64),
+                }),
+            },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+        ];
+        for i in 0..self.info.image_inputs {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 2 + i as u32,
+                resource: wgpu::BindingResource::TextureView(&self.black.view),
+            });
+        }
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&self.label),
+            layout: &self.bind_layout,
+            entries: &entries,
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(&self.label),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &out.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            timestamp_writes: timer,
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bind_group, &[offset as u32]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+// ============================================================
+// GpuTimer：render pass 1つの GPU での描画時間を測る（[FX] の解像度を自動で落とすのに使う）
+//   GPU が TIMESTAMP_QUERY に対応している時だけ作れる（main.rs の request_gpu_timer で有効にしている）
+//   結果は数フレーム遅れて届く。読み終わるまでは次を測らない（その間 writes() は None）
+//   使い方（毎フレーム。submit ごとに1回ずつ）：
+//     timer.copy(&mut enc)（前のフレームで測った分を読み戻し用へ）
+//     let w = timer.writes();  → GeneratorPass::run(…, w) → timer.resolve(&mut enc)
+//     queue.submit → timer.after_submit() → device.poll(Poll) → timer.take_ms()
+//   ⚠ resolve と copy を同じ submit に入れると、この PC（AMD・Vulkan）ではコピーが先に走って
+//     1つ前の値が読めてしまった。なので copy は次の submit に回す
+// ============================================================
+
+pub struct GpuTimer {
+    query: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    period_ns: f32, // 1目盛りが何ナノ秒か
+    state: TimerState,
+}
+
+enum TimerState {
+    Idle,     // 次のフレームで測れる
+    Resolved, // このフレームで測った（submit 待ち）
+    NeedCopy, // 測ったものが GPU にある（次の submit で読み戻し用へコピーする）
+    Copied,   // コピーを入れた（submit 待ち）
+    Mapping(std::sync::Arc<std::sync::atomic::AtomicU8>), // 読み戻し中（0 = まだ / 1 = 届いた / 2 = 失敗）
+}
+
+impl GpuTimer {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let query = device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("gpu_timer"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 2,
+        });
+        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_timer_resolve"),
+            size: 16,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_timer_readback"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Some(Self { query, resolve, readback, period_ns: queue.get_timestamp_period(), state: TimerState::Idle })
+    }
+
+    // このフレームで測るなら render pass に渡すもの（前の結果を待っている間は None）
+    pub fn writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        matches!(self.state, TimerState::Idle).then_some(wgpu::RenderPassTimestampWrites {
+            query_set: &self.query,
+            beginning_of_pass_write_index: Some(0),
+            end_of_pass_write_index: Some(1),
+        })
+    }
+
+    // writes() を渡した render pass の後に、同じ encoder で呼ぶ
+    pub fn resolve(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if matches!(self.state, TimerState::Idle) {
+            encoder.resolve_query_set(&self.query, 0..2, &self.resolve, 0);
+            self.state = TimerState::Resolved;
+        }
+    }
+
+    // 前の submit で測ったものを読み戻し用へコピーする（submit の前に、どの encoder でもよい）
+    pub fn copy(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if matches!(self.state, TimerState::NeedCopy) {
+            encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.readback, 0, 16);
+            self.state = TimerState::Copied;
+        }
+    }
+
+    // queue.submit の後に呼ぶ（測った submit → 次で copy、copy した submit → 読み戻しを頼む）
+    pub fn after_submit(&mut self) {
+        if matches!(self.state, TimerState::Resolved) {
+            self.state = TimerState::NeedCopy;
+        } else if matches!(self.state, TimerState::Copied) {
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let f = flag.clone();
+            self.readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                f.store(if r.is_ok() { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
+            });
+            self.state = TimerState::Mapping(flag);
+        }
+    }
+
+    // 結果が届いていれば描画時間（ミリ秒）。device.poll の後に呼ぶ
+    pub fn take_ms(&mut self) -> Option<f32> {
+        let TimerState::Mapping(flag) = &self.state else { return None };
+        let ms = match flag.load(std::sync::atomic::Ordering::Acquire) {
+            0 => return None,
+            1 => {
+                let ms = self.readback.slice(..).get_mapped_range().ok().map(|data| {
+                    let t0 = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                    let t1 = u64::from_le_bytes(data[8..16].try_into().unwrap());
+                    t1.saturating_sub(t0) as f64 * self.period_ns as f64 / 1e6
+                });
+                self.readback.unmap();
+                ms.map(|m| m as f32)
+            }
+            _ => None,
+        };
+        self.state = TimerState::Idle;
+        ms
+    }
+}
+
+// 絵を CPU に読み戻す（RGBA が width × height 個。サムネイル用。GPU を待つので毎フレームは呼ばない）
+pub fn read_rgba(device: &wgpu::Device, queue: &wgpu::Queue, tex: &GpuTexture) -> Result<Vec<u8>, String> {
+    let row = (tex.width * 4).div_ceil(256) * 256; // 1行は 256 バイト区切り
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("read_rgba"),
+        size: (row * tex.height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture: &tex.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(tex.height) },
+        },
+        wgpu::Extent3d { width: tex.width, height: tex.height, depth_or_array_layers: 1 },
+    );
+    queue.submit([enc.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("GPU の待機に失敗: {e}"))?;
+    rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("読み戻しに失敗: {e}"))?;
+    let data = buf.slice(..).get_mapped_range().map_err(|e| format!("読み戻しに失敗: {e:?}"))?;
+    Ok((0..tex.height)
+        .flat_map(|y| data[(y * row) as usize..(y * row + tex.width * 4) as usize].to_vec())
+        .collect())
+}
+
+// シェーダーのソースから1フレーム目（TIME = 0）を描いて RGBA で返す（サムネイル用・テスト用）
+pub fn render_shader_thumbnail(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    source: &str,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    let shader = crate::backend::isf::compile(source)?;
+    let mut pass = GeneratorPass::new(device, "thumbnail", shader)?;
+    thumbnail_of(device, queue, &mut pass, width, height)
+}
+
+// 作ってあるシェーダーの1フレーム目（TIME = 0）を描いて RGBA で返す
+//   ⚠ GPU に仕事を送る（submit）ので、UI スレッドから呼ぶこと。
+//     別スレッドから送ると、ウィンドウの大きさが変わった時の作り直し（Surface::configure）と重なって
+//     wgpu が「Failed to wait for GPU to come idle」で止まる（アプリが落ちる）
+pub fn thumbnail_of(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pass: &mut GeneratorPass,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    let out = GpuTexture::new(device, width, height, "thumbnail");
+    let frame = crate::backend::isf::FrameValues { bpm: 120.0, ..Default::default() };
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut enc = device.create_command_encoder(&Default::default());
+    pass.begin_frame();
+    pass.run(device, queue, &mut enc, &out, &frame, &[], None);
+    queue.submit([enc.finish()]);
+    if let Some(e) = pollster::block_on(scope.pop()) {
+        return Err(format!("描画に失敗:\n{e}"));
+    }
+    let mut rgba = read_rgba(device, queue, &out)?;
+    for px in rgba.chunks_exact_mut(4) {
+        px[3] = 255; // サムネは不透明で見せる（透明を返すシェーダーもあるため）
+    }
+    Ok(rgba)
+}
+
+// ============================================================
 // テスト：GPU で実際に描いて読み戻す（cargo test）
 // ============================================================
 
@@ -903,6 +1282,164 @@ mod tests {
         // 左右反転：左が青になる
         let img = draw(Transform2D { flip_h: true, ..Default::default() });
         assert!(close(px(&img, 1, 4), blue), "左右反転: {:?}", px(&img, 1, 4));
+    }
+
+    // GpuTimer：シェーダーの描画時間を測れる（大きく描くほど長い）。TIMESTAMP_QUERY が無い GPU ではスキップ
+    #[test]
+    fn gpu_timer_measures() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("GPU が無いのでスキップ");
+            return;
+        };
+        if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            eprintln!("TIMESTAMP_QUERY が無いのでスキップ");
+            return;
+        }
+        let desc = wgpu::DeviceDescriptor { required_features: wgpu::Features::TIMESTAMP_QUERY, ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
+        let src = "/*{ \"INPUTS\": [] }*/\nvoid main() {\n  vec2 p = gl_FragCoord.xy / RENDERSIZE;\n  float v = 0.0;\n  \
+                   for (int i = 0; i < 2000; i++) { v += sin(p.x * float(i) + TIME + v * 0.001) * cos(p.y * float(i)); }\n  \
+                   gl_FragColor = vec4(vec3(v * 0.01), 1.0);\n}\n";
+        let mut pass = GeneratorPass::new(&device, "timer", crate::backend::isf::compile(src).unwrap()).unwrap();
+        let mut timer = GpuTimer::new(&device, &queue).expect("TIMESTAMP_QUERY があるので作れる");
+        let mut measure = |w: u32, h: u32| -> f32 {
+            let out = GpuTexture::new(&device, w, h, "timer_out");
+            let mut enc = device.create_command_encoder(&Default::default());
+            pass.begin_frame();
+            let writes = timer.writes();
+            assert!(writes.is_some(), "前の結果を読み終わっていれば測れる");
+            pass.run(&device, &queue, &mut enc, &out, &Default::default(), &[], writes);
+            timer.resolve(&mut enc);
+            assert!(timer.writes().is_none(), "読み終わるまでは次を測らない");
+            queue.submit([enc.finish()]);
+            timer.after_submit();
+            // 次のフレーム（待たずに続けて submit）でコピー
+            let mut enc = device.create_command_encoder(&Default::default());
+            timer.copy(&mut enc);
+            queue.submit([enc.finish()]);
+            timer.after_submit();
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            timer.take_ms().expect("待った後なら届いている")
+        };
+        let _ = measure(64, 64); // 1回目は準備が入るので捨てる
+        let small = measure(480, 270);
+        let big = measure(1920, 1080);
+        eprintln!("480×270: {small:.3}ms / 1920×1080: {big:.3}ms");
+        assert!(small > 0.0 && big > small, "大きく描くほど長い: {small} / {big}");
+    }
+
+    // ISF の 0入力シェーダー：左が黒・右が赤のグラデーション（左右）と、上下の向き（上が緑 = OpenGL と同じ向き）
+    #[test]
+    fn generator_pass() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("GPU が無いのでスキップ");
+            return;
+        };
+        let src = r#"/*{ "INPUTS": [ { "NAME": "level", "TYPE": "float", "DEFAULT": 1.0 } ] }*/
+void main() {
+    vec2 uv = isf_FragNormCoord;
+    gl_FragColor = vec4(uv.x * level, uv.y > 0.5 ? 1.0 : 0.0, TIME, 1.0);
+}"#;
+        let shader = crate::backend::isf::compile(src).unwrap();
+        let mut pass = GeneratorPass::new(&device, "test_gen", shader).unwrap();
+        let out = GpuTexture::new(&device, 8, 8, "out");
+        let frame = crate::backend::isf::FrameValues { time: 0.5, ..Default::default() };
+        pass.begin_frame();
+        let mut enc = device.create_command_encoder(&Default::default());
+        pass.run(&device, &queue, &mut enc, &out, &frame, &[], None);
+        queue.submit([enc.finish()]);
+        let img = read_rgba(&device, &queue, &out).unwrap();
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 8 + x) * 4;
+            [img[i], img[i + 1], img[i + 2], img[i + 3]]
+        };
+        assert!(px(0, 0)[0] < 30 && px(7, 0)[0] > 220, "左右のグラデーション: {:?} {:?}", px(0, 0), px(7, 0));
+        assert!(px(0, 0)[1] > 250 && px(0, 7)[1] < 5, "上が緑（左下原点の y が上向き）: {:?} {:?}", px(0, 0), px(0, 7));
+        assert!((126..=129).contains(&px(3, 3)[2]), "TIME = 0.5: {:?}", px(3, 3));
+
+        // INPUTS の値を変えると反映される（level = 0 → 赤が消える）
+        pass.begin_frame();
+        let mut enc = device.create_command_encoder(&Default::default());
+        pass.run(&device, &queue, &mut enc, &out, &frame, &[[0.0; 4]], None);
+        queue.submit([enc.finish()]);
+        let img = read_rgba(&device, &queue, &out).unwrap();
+        assert!(img[(7 * 4) as usize] < 5, "level 0 で赤が残っている");
+
+        // サムネ：GPU で通らないシェーダーでも落ちずにエラーを返す
+        assert!(render_shader_thumbnail(&device, &queue, "void main() {}", 16, 9).is_err());
+        let thumb = render_shader_thumbnail(&device, &queue, src, 16, 9).unwrap();
+        assert_eq!(thumb.len(), 16 * 9 * 4);
+    }
+
+    // 手元の ISF フォルダの全シェーダーを 1920×1080 で描いてみる（GIOCKIE_ISF_DIRS がある時だけ）
+    //   真っ黒のもの・GPU で通らないもの・重いもの（1枚の描画時間）を表示する
+    #[test]
+    fn generator_local_folders() {
+        let Ok(dirs) = std::env::var("GIOCKIE_ISF_DIRS") else { return };
+        let Some((device, queue)) = gpu() else { return };
+        let out = GpuTexture::new(&device, 1920, 1080, "out");
+        let mut results = Vec::new();
+        for dir in dirs.split(';') {
+            for path in walk(std::path::Path::new(dir)) {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let Ok(src) = std::fs::read_to_string(&path) else { continue };
+                let shader = match crate::backend::isf::compile(&src) {
+                    Ok(s) => s,
+                    Err(_) => continue, // naga で通らないものは isf のテストで出している
+                };
+                let mut pass = match GeneratorPass::new(&device, &name, shader) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("GPU NG {name}: {}", e.lines().take(4).collect::<Vec<_>>().join(" / "));
+                        continue;
+                    }
+                };
+                // 1回目は準備込みなので捨てて、3回の平均
+                let mut ms = 0.0;
+                let mut lit = 0;
+                for k in 0..4 {
+                    let frame = crate::backend::isf::FrameValues { time: 1.0 + k as f32, bpm: 120.0, ..Default::default() };
+                    pass.begin_frame();
+                    let t0 = std::time::Instant::now();
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    pass.run(&device, &queue, &mut enc, &out, &frame, &[], None);
+                    queue.submit([enc.finish()]);
+                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    if k > 0 {
+                        ms += t0.elapsed().as_secs_f64() * 1000.0 / 3.0;
+                    }
+                    if k == 3 {
+                        let img = read_rgba(&device, &queue, &out).unwrap();
+                        lit = img.chunks_exact(4).step_by(97).filter(|p| p[0] > 8 || p[1] > 8 || p[2] > 8).count();
+                    }
+                }
+                results.push((ms, name, lit));
+            }
+        }
+        results.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (ms, name, lit) in &results {
+            eprintln!("{ms:7.2} ms  lit={lit:6}  {name}");
+        }
+        eprintln!("GPU OK {}", results.len());
+    }
+
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut v = Vec::new();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                v.extend(walk(&p));
+            } else if p
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| crate::backend::isf::SHADER_EXTS.contains(&x.to_ascii_lowercase().as_str()))
+            {
+                v.push(p);
+            }
+        }
+        v.sort();
+        v
     }
 
     // クロスフェード：真ん中で両方 50%。片方が空なら、もう片方が濃さ半分

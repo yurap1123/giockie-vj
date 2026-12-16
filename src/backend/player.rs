@@ -192,11 +192,11 @@ use std::path::PathBuf;
 
 // [Vid] / [Pic] をまとめて扱う部品
 // Pic も「1フレームの動画」として /hap/ に入っているので、どちらも再生するファイルのパスを返す
-// Spout は ffmpeg で再生しないので None
+// Spout・Shader（[FX]）は ffmpeg で再生しないので None（Shader は render.rs が GPU で毎フレーム描く）
 pub fn asset_media_path(asset: &AssetData, workspace: &Path) -> Option<PathBuf> {
     match asset.kind {
         AssetKind::Hap | AssetKind::Pic => Some(workspace.join(&asset.source)),
-        AssetKind::Spout => None,
+        AssetKind::Spout | AssetKind::Shader => None,
     }
 }
 

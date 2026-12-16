@@ -54,13 +54,14 @@ pub enum BlendMode {
     Color,
 }
 
-// 素材の種類（素材パレットの [Vid][Pic][Spout] タブにも使う）
+// 素材の種類（素材パレットの [Vid][Pic][FX][Spout] タブにも使う）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AssetKind {
     #[default]
     Hap,
     Pic,
-    Spout, // 第2段階：Spout 受信ソース
+    Spout,  // 第2段階：Spout 受信ソース
+    Shader, // [FX]：ISF / Shadertoy の GLSL シェーダー（0入力 → 1出力で毎フレーム描く）
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -323,6 +324,11 @@ pub struct SlotData {
     pub speed: f32,                // 再生速度
     pub play_mode: PlayMode,       // ループ / 往復 / ワンショット
     pub source_bpm: Option<f32>,   // 第2段階：動画元のBPM
+    // [FX]（シェーダー）だけ使う
+    #[serde(default)]
+    pub shader_height: Option<u32>, // 描く解像度（縦のピクセル数）。None = 環境設定の上限のまま
+    #[serde(default = "default_true")]
+    pub shader_auto: bool, // 重い時は 1 フレームの描画が 50ms 以下になるまで解像度を自動で落とす
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,6 +338,7 @@ pub struct AssetData {
     // Hap  : /hap/ 内の相対パス（例 "hap/xxx.mov"）
     // Pic  : 1フレームの動画に変換して /hap/ に入れたもののパス
     // Spout: 送信元の名前
+    // Shader: /hap/ にコピーしたシェーダーのファイル（例 "hap/Lava.fs"）。プロジェクトの ZIP に一緒に入る
     pub source: String,
 }
 
@@ -783,6 +790,8 @@ pub struct AppSettings {
     pub midi_bindings: Vec<MidiBinding>,   // MIDI の割り当て（MIDI Learn で作る）
     pub link_enabled: bool,                // Ableton Link に参加するか（次に起動した時もこのまま）
     pub link_quantum: f64,                 // 何拍で1小節か（Link の位相合わせの単位。初期値 4）
+    pub shader_folders: Vec<String>,       // [FX] のシェーダーを探すフォルダ（中のフォルダも探す）
+    pub shader_max_height: u32,            // [FX] を描く解像度の上限（縦のピクセル数。横は出力の縦横比で決まる）
 }
 
 impl Default for AppSettings {
@@ -796,8 +805,23 @@ impl Default for AppSettings {
             midi_bindings: Vec::new(),
             link_enabled: false,
             link_quantum: 4.0,
+            shader_folders: Vec::new(),
+            shader_max_height: 1080,
         }
     }
+}
+
+// [FX]（シェーダー）を描く解像度の選択肢（縦のピクセル数）。重いシェーダーは下げると軽くなる
+//   （縦が半分で約4倍速い。描いた後で出力の大きさに引き伸ばす）
+//   環境設定の shader_max_height が上限、ブロックごとの SlotData.shader_height はその中から選ぶ
+pub const SHADER_HEIGHTS: [u32; 7] = [2160, 1440, 1080, 720, 540, 360, 270];
+
+// [FX] を描く大きさ（幅, 高さ）。縦 = min(ブロックの指定, 環境設定の上限, 出力の縦)、横は出力の縦横比
+pub fn shader_render_size(output: (u32, u32), max_height: u32, block_height: Option<u32>) -> (u32, u32) {
+    let (ow, oh) = (output.0.max(1), output.1.max(1));
+    let h = block_height.unwrap_or(u32::MAX).min(max_height).min(oh).max(1);
+    let w = ((ow as u64 * h as u64 + oh as u64 / 2) / oh as u64).max(1) as u32;
+    (w, h)
 }
 
 // ---------- MIDI の割り当て（環境設定に保存） ----------
@@ -1365,6 +1389,8 @@ impl Default for SlotData {
             speed: 1.0, // 0.0 ではなく 1.0
             play_mode: PlayMode::default(),
             source_bpm: None,
+            shader_height: None,
+            shader_auto: true,
         }
     }
 }

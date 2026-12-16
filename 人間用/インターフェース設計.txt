@@ -9,6 +9,7 @@
 // src のフォルダ分け（main.rs だけ直下。各フォルダの mod.rs で中のファイルを読み込む）
 //   src/frontend/ … 画面：app.rs（操作画面・全画面出力・負荷表示）/ screens.rs（モニター一覧）
 //   src/backend/  … 映像・データ：gpu.rs / render.rs / player.rs / project.rs / settings.rs / types.rs
+//                   / isf.rs（ISF・Shadertoy の変換）/ shader_lib.rs（[FX] のフォルダ探し・サムネ）
 //   src/function/ … 単体の機能：clock.rs / link.rs / midi.rs / platform.rs / sysmon.rs
 //   コードの中では crate::backend::types のようにフォルダ名から書く
 //   ファイルを足す時：フォルダに置いて、そのフォルダの mod.rs に pub mod を1行足す
@@ -121,16 +122,78 @@ mod の設定値（mod パネルの Mod1, Mod2 … のタブ）
     Project.assets: Vec<AssetData>　保存○
     AssetData {
         id: AssetId
-        kind: AssetKind　 Hap / Pic / Spout（[Vid][Pic][Spout] タブにも使う）
+        kind: AssetKind　 Hap / Pic / Shader / Spout（[Vid][Pic][FX][Spout] タブにも使う）
         source: String　　Hap  ：/hap/ 内の相対パス（例 "hap/xxx.mov"）
         　　　　　　　　　Pic  ：1フレームの動画に変換して /hap/ に入れたもののパス
+        　　　　　　　　　Shader：/hap/ にコピーしたシェーダーのファイル（例 "hap/Lava.fs"）。ZIP に一緒に入る
         　　　　　　　　　Spout：送信元の名前（第2段階）
     }
     取り込み：project::import_to_hap(元ファイル, workspace) -> Result<AssetData, String>
         今は /hap/ にそのままコピーするだけ（同名があれば 名前_1, 名前_2 …）。id は呼んだ側で振り直す
-        動画（mov mp4 m4v avi mkv webm wmv）→ Hap、画像（png jpg jpeg bmp gif webp）→ Pic
+        動画（mov mp4 m4v avi mkv webm wmv）→ Hap、画像（png jpg jpeg bmp gif webp）→ Pic、シェーダー（fs frag glsl）→ Shader
         TODO：HAP 変換、Pic を1フレームの動画に変換
+    シェーダーの取り込み：project::import_shader(元ファイル, workspace) -> Result<AssetData, String>
+        設定の一覧から選んだ時。/hap/ にコピーするだけ（.txt の ISF もそのまま）
     素材サムネ：GiockieTestApp.thumbnails: HashMap<AssetId, egui::TextureHandle>　保存×
+      Shader の素材は GiockieTestApp.shader_asset_state: HashMap<AssetId, ShaderThumbState> にも状態を持つ
+      （Pending 作り中 / Ready { tex, description, credit, has_image_input } / Failed(エラー)）
+      無ければ毎フレーム poll_shader_thumbs で ShaderThumbWorker に頼む（プロジェクトを開いた時・D&D した時もこれで出る）
+[FX] シェーダー素材（ISF / Shadertoy）
+    読む・変換する：src/backend/isf.rs
+      isf::compile(ソース) -> Result<CompiledShader { info: ShaderInfo, module: naga::Module }, String>
+        parse でヘッダーを読む → to_glsl450 で Vulkan 向け GLSL 450 にする → naga（glsl-in）で読んで検証
+      ShaderInfo { format: Isf / Shadertoy, description, credit, inputs: Vec<ShaderInput>, image_inputs }
+      ShaderInput { name, kind: Float / Long / Bool / Event / Color / Point2D / Image, default: [f32; 4], min, max, offset }
+      変換でやっていること：
+        ・uniform を1つのブロック IsfParams にまとめる（std140。0〜63 バイトが TIME 〜 isf_mouse、64 から INPUTS）
+        ・gl_FragCoord は上下を反転（OpenGL は左下が原点）、gl_FragColor は出力変数に
+        ・texture2D / IMG_NORM_PIXEL / IMG_PIXEL / IMG_SIZE / IMG_THIS_PIXEL → texture()
+        ・グローバル変数の初期化（GLSL 450 では書けない）を main の最初の代入に移す。void main → isf_user_main
+        ・シェーダーが自分で書いた uniform 宣言：こちらが用意している名前なら消す、知らない名前は普通の変数（値 0）
+        ・JSON の // コメント・最後のカンマは読めるように直す
+      足している値：TIME / TIMEDELTA / FRAMEINDEX / RENDERSIZE / DATE / BEAT / BAR_PHASE / BPM
+        Shadertoy 形式は iTime / iTimeDelta / iFrame / iResolution / iMouse / iDate / iChannel0〜3 を同じ値に #define
+      isf::pack_uniforms(info, &FrameValues, 値) -> Vec<u8>　uniform のバイト列（UNIFORM_BYTES = 1024）
+      読めないもの：PASSES 2つ以上・TARGET・IMPORTED・audio
+    描く：gpu.rs の GeneratorPass（入力0 → 出力1）
+      GeneratorPass::new(device, label, CompiledShader) -> Result<Self, String>（GPU 側のエラーはエラースコープで受け取る。落ちない）
+      run(…, out, &FrameValues, 値)　out の大きさが RENDERSIZE。値が空なら DEFAULT
+      映像入力（image / iChannel）には 1×1 の黒をつなぐ。1フレームに同じシェーダーを 16 回まで描ける
+    サムネ：gpu::thumbnail_of(device, queue, &mut GeneratorPass, 幅, 高さ) -> RGBA（TIME = 0。不透明にする）
+      ⚠ GPU に仕事を送る（submit）のは UI スレッドだけ。別スレッドから送ると、ウィンドウの作り直し
+        （Surface::configure）と重なった時に wgpu が「Failed to wait for GPU to come idle」で止まってアプリが落ちた
+    設定の一覧：src/backend/shader_lib.rs
+      shader_lib::scan(フォルダ) -> Vec<PathBuf>　中のフォルダも探す。.fs .frag .glsl と、先頭が /* の .txt
+      ThumbWorker：request(ThumbKey, パス) で頼み、poll() を UI スレッドから毎フレーム呼ぶ
+        別スレッド：ファイルを読む → isf::compile → GeneratorPass::new（ここまで GPU に仕事は送らない）
+        UI スレッド：poll の中で 1 フレーム 2 本（THUMBS_PER_FRAME）ずつ描いて読み戻す。サムネは 192×108
+        ThumbKey::File(パス)（設定の一覧）/ ThumbKey::Asset(AssetId)（素材パレット）
+      GiockieTestApp.shader_lib: Option<Vec<PathBuf>>（None = まだ探していない）/ shader_lib_thumbs: HashMap<PathBuf, ShaderThumbState>　保存×
+      add_shader_asset(パス)：同じ中身の Shader 素材がもう入っていれば入れない。サムネは一覧のものを使い回す
+    合成：render.rs（下の「GPU 合成」）
+      VjRenderer.shaders: HashMap<AssetId, ShaderSlot（Ready(GeneratorPass) / Failed）>
+        素材パレットにあってまだ作っていないものを 1 フレーム 1 本ずつ前もって作る（ブロックを押した瞬間に止まらないように）
+        作れなかったものは take_shader_errors() で UI に渡してお知らせに出す。そのトラックは飛ばす
+      reset_assets()：別のプロジェクトを開いた時に呼ぶ（素材の番号が振り直されるので作ったシェーダーを捨てる）
+      時間：shader_frame(input, start_beat, frame_index) -> FrameValues
+        TIME = (今の拍 − ブロックが始まった拍) × 60 ÷ 120（SHADER_BASE_BPM）。BPM120 で実時間と同じ
+        start_beat はブロックが始まった時の拍を切り捨て（拍の頭から数える）。tap で拍が戻った時はマイナスにせず 0
+        BEAT = ブロックが始まってからの拍数、BAR_PHASE = 通算拍数 ÷ link_quantum の端数（0〜1）、TIMEDELTA = dt × BPM ÷ 120
+      描く大きさ：types::shader_render_size((出力幅, 出力高さ), AppSettings.shader_max_height, SlotData.shader_height) -> (幅, 高さ)
+        縦 = min(ブロックの指定, 環境設定の上限, 出力の縦)、横 = 出力の縦横比。選択肢は types::SHADER_HEIGHTS
+      自動（SlotData.shader_auto。初期値 true）：render::shader_auto_step(重さ, 画素数, 今の番号, 予算) -> AUTO_STEPS の番号
+        AUTO_STEPS = ブロックの解像度に対する倍率 1.0 〜 0.125（11段）。まだ測っていなければ 0.25 から始める
+        今の大きさで予算を超えそうなら予算の 8 割に収まる所まで下げる。上げるのは 7 割に収まる時だけ
+        予算 = render::shader_budgets(「自動」の本数, 「自動」オフの合計 ms)
+             = min(SHADER_BUDGET_MS（16ms）, (SHADER_TOTAL_BUDGET_MS（50ms）− オフの合計) ÷ 本数)
+          数えるのはこのフレームで描くもの（Mute・Opacity 0 などは除く）。オフの合計は覚えている重さ × 画素数
+        重さ = VjRenderer.shader_cost: HashMap<AssetId, f32>（1画素あたりの ms。重くなったらすぐ、軽くなったらゆっくり合わせる）
+      描画時間を測る：gpu.rs の GpuTimer（TrackTex に1つずつ。TIMESTAMP_QUERY が無い GPU では None → 自動は効かない）
+        main.rs の request_gpu_timer で、GPU が対応していれば TIMESTAMP_QUERY を有効にしてデバイスを作る
+        測る submit で resolve → 次の submit で読み戻し用へ copy → map_async → device.poll(Poll) で受け取る
+        ⚠ resolve と copy を同じ submit に入れると、この PC（AMD・Vulkan）では1つ前の値が読めた。なので1つ遅らせている
+      VjRenderer::shader_status(deck, トラック) -> Option<ShaderStatus { width, height, gpu_ms, lowered }>（そざい setting の「今」）
+      VjRenderer::can_measure_gpu() -> bool（false なら そざい setting の「自動」を押せなくする）
 エフェクト本体（マスター・トラック共通）
     EffectDef { kind: EffectKind, name: 表示名, params: &[EffectParamDef], wgsl: include_str!("../shaders/〜.wgsl") }
     一覧は types.rs の EFFECT_DEFS。EffectKind：Monochrome, Outline, RgbShift, Pixelate,
@@ -180,13 +243,17 @@ GPU の部品（src/backend/gpu.rs）
     EffectPass　　入力1 → 出力1。EffectPass::for_effect(device, EffectKind) で作る
                   run(…, input, out, mix, &params, time_sec)
                   MIX は BlendPass を使わず、エフェクトのシェーダーの中で原画と混ぜる（1パスで済む）
+    GeneratorPass 入力0 → 出力1。[FX] のシェーダー（上の「[FX] シェーダー素材」）
+    read_rgba(device, queue, &GpuTexture) -> RGBA　CPU に読み戻す（GPU を待つ。サムネ用）
     フレームの最初に各パスの begin_frame() を呼ぶ。出力先は入力と別の絵にする
 GPU 合成（src/backend/render.rs）
     GiockieTestApp.renderer: Option<VjRenderer>　保存×（wgpu が使えなければ None で出力は空）
     VjRenderer::new(render_state, 幅, 高さ)　起動時に1回（GiockieTestApp::new(cc) の中）
-    render_frame(&RenderInput { scene, master_effects, master_opacity, time_sec }, frames) -> RenderOutputs
+    render_frame(&RenderInput { scene, master_effects, master_opacity, time_sec,
+                                assets, workspace, beat, bpm, bar_beats, dt_sec, shader_max_height }, frames) -> RenderOutputs
       frames = PlayManager::collect_frames()（そのフレームで新しく届いた絵だけ。届かないトラックは前の絵のまま）
       ① 届いたフレームをトラックごとのテクスチャに書き込む（素材が替わったトラックの古い絵は捨てる）
+         [FX] のトラックはシェーダーの描き先のテクスチャを用意して、②で重ねる直前に GeneratorPass で描く
       ② Deck ごとに、透明の土台へ トラック8 → … → トラック1 の順に BlendPass で重ねる
          動画の無いトラック（空・選択なし・Mute／Solo で非表示・Opacity 0・まだ1枚も届いていない）は飛ばす
       ③ Deck の絵を黒の上に置いて A出力・B出力
@@ -206,6 +273,8 @@ GPU 合成（src/backend/render.rs）
       場所：AppData\Roaming\giocatories\giockie-vj\config\settings.json
       保存するとき：設定ウィンドウを閉じた時、MIDI の割り当てを足した・外した時、アプリ終了時（App::on_exit）
     link_enabled: bool（Ableton Link に参加するか）/ link_quantum: f64（初期値 4）も AppSettings に入っている
+    shader_folders: Vec<String>（[FX] のシェーダーを探すフォルダ）/ shader_max_height: u32（[FX] を描く解像度の上限。縦のピクセル数。初期値 1080）も入っている
+      設定ウィンドウの [シェーダー] タブ（SettingsTab::Shaders）。フォルダを足した・外した時にも保存
 Ableton Link（src/function/link.rs）
     ライブラリ：third_party/ableton-link-rs（crates.io の ableton-link-rs 0.1.2 を Windows で公式の Link とつながるよう直したコピー。GPL-3.0）
       直した所は third_party/ableton-link-rs/Cargo.toml の先頭に書いてある
@@ -275,7 +344,7 @@ UIの「今どこを選択中か」
         selected_deck: DeckSide　　 A / B
         selected_track: u8　　　　　Efect / そざい setting で編集中のトラック
         selected_slot: u8　　　　　 そざい setting で編集中のブロック
-        palette_tab: AssetKind　　　[Vid][Pic][Spout] どれを開いているか
+        palette_tab: AssetKind　　　[Vid][Pic][FX][Spout] どれを開いているか
         screen: ScreenMode　　　　　Normal / Node（Go Node）
     }
 メインアウト / A・Bアウト
@@ -379,3 +448,7 @@ Solo（S）
         → 前回の起動し直しから 0.15 秒ほど空ける（デバウンス）か、ドラッグを離したときだけ反映する
 動画元のBPM（第2段階）
     未入力なら None。　source_bpm: Option<f32>　保存○
+[FX] の描く解像度（ブロックごと。そざい setting）
+    shader_height: Option<u32>　保存○　縦のピクセル数。None = 環境設定の上限（AppSettings.shader_max_height）のまま
+    shader_auto: bool　保存○　初期値 true。重い時は描画が 1 本 16ms・全部で 50ms 以下になるまで自動で下げる
+    （どちらも古い project.json に無ければ初期値で読む。描く大きさの決め方は「[FX] シェーダー素材」の「描く大きさ」）

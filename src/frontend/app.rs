@@ -35,6 +35,7 @@ const CARD_PAD: f32 = 3.0; // カードの内側の余白
 const COL_HEADER_H: f32 = 22.0; // ブロック番号 1 2 3 … の行
 const DECK_GAP: f32 = 4.0;
 const C_HOLD_SECS: f64 = 0.5; // C ボタンの長押し時間
+const SHADER_CELL: egui::Vec2 = egui::vec2(128.0, 72.0); // 設定のシェーダー一覧のサムネ1つ（16:9）
 const FULLSCREEN_BORDER_PX: f32 = 8.0; // 全画面出力の白い枠線の太さ（モニターの実ピクセル）
 
 // Deck の配色
@@ -68,6 +69,11 @@ pub struct GiockieTestApp {
     pub settings: AppSettings,             // 環境設定（起動時に settings.json から読む）
     pub settings_open: bool,               // 設定ウィンドウを開いているか
     pub settings_tab: SettingsTab,         // 設定ウィンドウのどのタブを見ているか
+    // ---- [FX]（シェーダー） ----
+    pub shader_thumbs: Option<ShaderThumbWorker>, // サムネイルを作るスレッド（wgpu が使えない時は None）
+    pub shader_lib: Option<Vec<PathBuf>>, // 設定のフォルダにあるシェーダー（None = まだ探していない。フォルダを変えたら探し直す）
+    pub shader_lib_thumbs: HashMap<PathBuf, ShaderThumbState>, // 設定の一覧のサムネイル
+    pub shader_asset_state: HashMap<AssetId, ShaderThumbState>, // 素材パレットの [FX] のサムネイルの状態（絵は thumbnails）
     // ---- MIDI ----
     pub midi: MidiEngine,
     pub midi_learn: bool, // MIDI Learn 中か（画面がグレーになり、割り当てられる所が光る）
@@ -180,10 +186,25 @@ impl PerfMeter {
     }
 }
 
+// [FX] のサムネイルの状態
+pub enum ShaderThumbState {
+    Pending, // 作っている途中
+    Ready {
+        tex: egui::TextureHandle,
+        description: String,
+        credit: String,
+        has_image_input: bool,
+    },
+    Failed(String), // 読めない・GPU で通らない（エラーの文章）
+}
+
+use crate::backend::shader_lib::{ThumbKey, ThumbWorker as ShaderThumbWorker};
+
 // 設定ウィンドウのタブ
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Environment,   // 環境設定（PCごと）
+    Shaders,       // [FX] のシェーダー（PCごと。フォルダと描く解像度。選ぶと素材パレットへ）
     Link,          // Ableton Link / Pioneer Beat Link（PCごと。環境設定に保存）
     Midi,          // MIDI マッピング（PCごと。環境設定に保存）
     MasterEffects, // マスターエフェクト（プロジェクト設定）
@@ -230,6 +251,10 @@ impl Default for GiockieTestApp {
             settings: crate::backend::settings::load(),
             settings_open: false,
             settings_tab: SettingsTab::Environment,
+            shader_thumbs: None, // new() で GPU が分かってから始める
+            shader_lib: None,
+            shader_lib_thumbs: HashMap::new(),
+            shader_asset_state: HashMap::new(),
             midi: MidiEngine::new(),
             midi_learn: false,
             midi_learn_target: None,
@@ -764,6 +789,58 @@ fn paint_thumb_fit(ui: &egui::Ui, tex: &egui::TextureHandle, area: egui::Rect) {
     egui::Image::new((tex.id(), rect.size()))
         .corner_radius(3.0)
         .paint_at(ui, rect);
+}
+
+// [FX] のサムネの枠（作り中は「…」、読めないものは赤の ✖、映像入力ありは右下に「入力」）
+fn paint_shader_thumb(ui: &egui::Ui, rect: egui::Rect, state: Option<&ShaderThumbState>) {
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, egui::Color32::from_gray(14));
+    let font = egui::FontId::proportional(11.0);
+    match state {
+        Some(ShaderThumbState::Ready { tex, has_image_input, .. }) => {
+            paint_thumb_fit(ui, tex, rect);
+            if *has_image_input {
+                let badge = egui::Rect::from_min_size(rect.right_bottom() - egui::vec2(30.0, 15.0), egui::vec2(28.0, 13.0));
+                p.rect_filled(badge, 3.0, egui::Color32::from_rgb(235, 180, 60));
+                p.text(badge.center(), egui::Align2::CENTER_CENTER, "入力", egui::FontId::proportional(9.5), egui::Color32::BLACK);
+            }
+        }
+        Some(ShaderThumbState::Failed(_)) => {
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, "✖ 読めません", font, egui::Color32::from_rgb(230, 90, 90));
+        }
+        _ => {
+            let dots = ".".repeat((ui.input(|i| i.time) * 3.0) as usize % 4);
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, format!("…{dots}"), font, egui::Color32::from_gray(150));
+        }
+    }
+    p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_gray(60)), egui::StrokeKind::Inside);
+}
+
+// [FX] のサムネにマウスを乗せた時の説明
+fn shader_tooltip(name: &str, path: Option<&std::path::Path>, state: Option<&ShaderThumbState>) -> String {
+    let mut s = name.to_owned();
+    match state {
+        Some(ShaderThumbState::Ready { description, credit, has_image_input, .. }) => {
+            if !description.is_empty() {
+                s += &format!("\n{description}");
+            }
+            if !credit.is_empty() {
+                s += &format!("\n作者: {credit}");
+            }
+            if *has_image_input {
+                s += "\n※映像入力があるシェーダー（今は黒い絵をつなぐので暗く見えることがあります）";
+            }
+        }
+        Some(ShaderThumbState::Failed(e)) => {
+            s += "\n✖ このシェーダーは使えません:\n";
+            s += &e.lines().take(10).collect::<Vec<_>>().join("\n");
+        }
+        _ => s += "\n（サムネイルを作っています）",
+    }
+    if let Some(p) = path {
+        s += &format!("\n{}", p.display());
+    }
+    s
 }
 
 // ブロックの左下に素材名を1行で描く（はみ出す分は「…」。サムネの上でも読めるよう黒い帯を敷く）
@@ -1660,9 +1737,20 @@ impl GiockieTestApp {
             sel.selected_track as usize,
             sel.selected_slot as usize,
         );
-        let asset_name = self.project.scenes[idx].deck(side).tracks[track].slots[slot]
-            .asset_id
-            .map(|id| self.asset_name(id));
+        let asset_id = self.project.scenes[idx].deck(side).tracks[track].slots[slot].asset_id;
+        let asset_name = asset_id.map(|id| self.asset_name(id));
+        let is_shader = asset_id
+            .is_some_and(|id| self.project.assets.iter().any(|a| a.id == id && a.kind == AssetKind::Shader));
+        // [FX] の今の解像度と描画時間（そのブロックが今描かれている時だけ）
+        let playing = self.project.scenes[idx].deck(side).tracks[track].active_slot() == Some(slot);
+        let shader_status = self
+            .renderer
+            .as_ref()
+            .filter(|_| is_shader && playing)
+            .and_then(|r| r.shader_status(side, track));
+        let can_measure = self.renderer.as_ref().is_some_and(|r| r.can_measure_gpu());
+        let out = (self.settings.output_width, self.settings.output_height);
+        let max_h = self.settings.shader_max_height;
 
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
@@ -1708,35 +1796,91 @@ impl GiockieTestApp {
             egui::Grid::new("slot_setting")
                 .num_columns(2)
                 .show(ui, |ui| {
-                    ui.label("速度");
-                    ui.add(
-                        egui::DragValue::new(&mut s.speed)
-                            .speed(0.01)
-                            .range(0.0..=8.0),
-                    );
-                    ui.end_row();
+                    if is_shader {
+                        // [FX]：描く解像度（環境設定の上限より上は選べない）と、重い時に自動で落とすか
+                        ui.label("解像度");
+                        let size_text = |h: Option<u32>| {
+                            let (w, h) = shader_render_size(out, max_h, h);
+                            format!("{w}×{h}")
+                        };
+                        // 上限より大きい指定が残っていたら（環境設定で上限を下げた時）上限として見せる
+                        let shown = s.shader_height.filter(|&h| h < max_h.min(out.1));
+                        egui::ComboBox::from_id_salt("shader_height")
+                            .selected_text(match shown {
+                                None => format!("{}（上限）", size_text(None)),
+                                Some(h) => size_text(Some(h)),
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut s.shader_height, None, format!("{}（上限）", size_text(None)))
+                                    .on_hover_text("環境設定の [シェーダー] の「解像度の上限」と同じ");
+                                for h in SHADER_HEIGHTS.into_iter().filter(|&h| h < max_h.min(out.1)) {
+                                    ui.selectable_value(&mut s.shader_height, Some(h), size_text(Some(h)));
+                                }
+                            });
+                        ui.end_row();
 
-                    ui.label("再生");
-                    egui::ComboBox::from_id_salt("play_mode")
-                        .selected_text(format!("{:?}", s.play_mode))
-                        .show_ui(ui, |ui| {
-                            for m in [PlayMode::Loop, PlayMode::PingPong, PlayMode::OneShot] {
-                                ui.selectable_value(&mut s.play_mode, m, format!("{m:?}"));
+                        ui.label("自動");
+                        ui.add_enabled_ui(can_measure, |ui| {
+                            ui.checkbox(&mut s.shader_auto, "重い時は解像度を落とす")
+                                .on_hover_text(format!(
+                                    "GPU で測った 1 フレームの描画時間が、このシェーダーで {}ms 以下・\n\
+                                     同時に描いているシェーダー全部で {}ms 以下になるまで、上の解像度から自動で落とす\n\
+                                     軽くなれば上の解像度まで戻す",
+                                    crate::backend::render::SHADER_BUDGET_MS,
+                                    crate::backend::render::SHADER_TOTAL_BUDGET_MS
+                                ))
+                                .on_disabled_hover_text("この GPU は描画時間を測れないので使えません");
+                        });
+                        ui.end_row();
+
+                        ui.label("今");
+                        match shader_status {
+                            Some(st) => {
+                                let ms = st.gpu_ms.map(|m| format!(" / {m:.1}ms")).unwrap_or_default();
+                                let text = format!("{}×{}{ms}", st.width, st.height);
+                                if st.lowered {
+                                    ui.colored_label(egui::Color32::from_rgb(230, 180, 60), format!("{text} ↓自動"))
+                                        .on_hover_text("重いので、上の解像度から自動で下げています");
+                                } else {
+                                    ui.label(text);
+                                }
+                            }
+                            None => {
+                                ui.weak("（描いていません）");
+                            }
+                        }
+                        ui.end_row();
+                    } else {
+                        ui.label("速度");
+                        ui.add(
+                            egui::DragValue::new(&mut s.speed)
+                                .speed(0.01)
+                                .range(0.0..=8.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("再生");
+                        egui::ComboBox::from_id_salt("play_mode")
+                            .selected_text(format!("{:?}", s.play_mode))
+                            .show_ui(ui, |ui| {
+                                for m in [PlayMode::Loop, PlayMode::PingPong, PlayMode::OneShot] {
+                                    ui.selectable_value(&mut s.play_mode, m, format!("{m:?}"));
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("素材BPM");
+                        let mut has = s.source_bpm.is_some();
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut has, "").changed() {
+                                s.source_bpm = has.then_some(120.0);
+                            }
+                            if let Some(b) = &mut s.source_bpm {
+                                ui.add(egui::DragValue::new(b).speed(0.1).range(20.0..=300.0));
                             }
                         });
-                    ui.end_row();
-
-                    ui.label("素材BPM");
-                    let mut has = s.source_bpm.is_some();
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut has, "").changed() {
-                            s.source_bpm = has.then_some(120.0);
-                        }
-                        if let Some(b) = &mut s.source_bpm {
-                            ui.add(egui::DragValue::new(b).speed(0.1).range(20.0..=300.0));
-                        }
-                    });
-                    ui.end_row();
+                        ui.end_row();
+                    }
 
                     let t = &mut s.transform;
                     ui.label("位置");
@@ -2511,6 +2655,7 @@ impl GiockieTestApp {
             for (kind, label) in [
                 (AssetKind::Hap, "Vid"),
                 (AssetKind::Pic, "Pic"),
+                (AssetKind::Shader, "FX"),
                 (AssetKind::Spout, "Spout"),
             ] {
                 ui.selectable_value(&mut self.ui_sel.palette_tab, kind, label);
@@ -2542,43 +2687,74 @@ impl GiockieTestApp {
             let pending: Vec<&PendingImport> = self.importing.iter().filter(|p| p.kind == tab).collect();
             if items.is_empty() && pending.is_empty() {
                 ui.add_space(20.0);
-                ui.vertical_centered(|ui| ui.weak("ここに動画・画像を\nドラッグ＆ドロップ"));
+                if tab == AssetKind::Shader {
+                    ui.vertical_centered(|ui| {
+                        ui.weak("設定 → シェーダー で\nフォルダを選んで\nサムネをクリック");
+                        if ui.small_button("シェーダーの設定を開く").clicked() {
+                            self.settings_open = true;
+                            self.settings_tab = SettingsTab::Shaders;
+                        }
+                    });
+                } else {
+                    ui.vertical_centered(|ui| ui.weak("ここに動画・画像を\nドラッグ＆ドロップ"));
+                }
             }
-            ui.horizontal_wrapped(|ui| {
-                for id in items {
-                    let name = self.asset_name(id);
-                    let thumb = self.thumbnails.get(&id).map(|t| t.id());
-                    ui.dnd_drag_source(egui::Id::unique(("asset", id.0)), id, |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(96.0);
-                            monitor(ui, egui::vec2(96.0, 54.0), thumb, "");
-                            if self.unconverted.contains(&id) {
-                                // HAP に変換できなかった素材：左上に ⚠
-                                let r = ui.min_rect();
-                                let badge = egui::Rect::from_min_size(r.left_top() + egui::vec2(3.0, 3.0), egui::vec2(16.0, 16.0));
-                                ui.painter().rect_filled(badge, 3.0, egui::Color32::from_rgb(235, 180, 60));
-                                ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(12.0), egui::Color32::BLACK);
-                                ui.interact(badge, ui.scope_id().with(("unconv", id.0)), egui::Sense::hover())
-                                    .on_hover_text("HAP に変換できなかったので元の動画のまま入っています（再生が重いことがあります）");
+            // 幅に入る数ずつ行に分けて並べる
+            //   （horizontal_wrapped は中身が ui.vertical だと折り返せず、1 行に並んでパレットが画面の外へはみ出した）
+            const CELL_W: f32 = 96.0;
+            let gap = ui.spacing().item_spacing.x;
+            let cols = (((ui.available_width() + gap) / (CELL_W + gap)).floor() as usize).max(1);
+            let cells: Vec<Result<AssetId, &PendingImport>> =
+                items.into_iter().map(Ok).chain(pending.into_iter().map(Err)).collect();
+            let t = ui.input(|i| i.time);
+            for row in cells.chunks(cols) {
+                ui.horizontal(|ui| {
+                    for cell in row {
+                        match *cell {
+                            Ok(id) => {
+                                let name = self.asset_name(id);
+                                let thumb = self.thumbnails.get(&id).map(|t| t.id());
+                                ui.dnd_drag_source(egui::Id::unique(("asset", id.0)), id, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(CELL_W);
+                                        if tab == AssetKind::Shader {
+                                            // [FX]：作り中・読めない・映像入力ありも見える枠
+                                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(CELL_W, 54.0), egui::Sense::hover());
+                                            let state = self.shader_asset_state.get(&id);
+                                            paint_shader_thumb(ui, rect, state);
+                                            resp.on_hover_text(shader_tooltip(&name, None, state));
+                                        } else {
+                                            monitor(ui, egui::vec2(CELL_W, 54.0), thumb, "");
+                                        }
+                                        if self.unconverted.contains(&id) {
+                                            // HAP に変換できなかった素材：左上に ⚠
+                                            let r = ui.min_rect();
+                                            let badge = egui::Rect::from_min_size(r.left_top() + egui::vec2(3.0, 3.0), egui::vec2(16.0, 16.0));
+                                            ui.painter().rect_filled(badge, 3.0, egui::Color32::from_rgb(235, 180, 60));
+                                            ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(12.0), egui::Color32::BLACK);
+                                            ui.interact(badge, ui.scope_id().with(("unconv", id.0)), egui::Sense::hover())
+                                                .on_hover_text("HAP に変換できなかったので元の動画のまま入っています（再生が重いことがあります）");
+                                        }
+                                        ui.add(egui::Label::new(egui::RichText::new(name).small()).truncate());
+                                    });
+                                });
                             }
-                            ui.add(egui::Label::new(egui::RichText::new(name).small()).truncate());
-                        });
-                    });
-                }
-                // 取り込み中（HAP 変換中）の仮の四角
-                let t = ui.input(|i| i.time);
-                for p in pending {
-                    ui.vertical(|ui| {
-                        ui.set_width(96.0);
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(96.0, 54.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 4.0, egui::Color32::from_gray(20));
-                        ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_gray(70)), egui::StrokeKind::Inside);
-                        let dots = ".".repeat((t * 2.0) as usize % 4);
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format!("Converting{dots}"), egui::FontId::proportional(11.0), egui::Color32::from_gray(170));
-                        ui.add(egui::Label::new(egui::RichText::new(&p.name).small().weak()).truncate());
-                    });
-                }
-            });
+                            // 取り込み中（HAP 変換中）の仮の四角
+                            Err(p) => {
+                                ui.vertical(|ui| {
+                                    ui.set_width(CELL_W);
+                                    let (rect, _) = ui.allocate_exact_size(egui::vec2(CELL_W, 54.0), egui::Sense::hover());
+                                    ui.painter().rect_filled(rect, 4.0, egui::Color32::from_gray(20));
+                                    ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_gray(70)), egui::StrokeKind::Inside);
+                                    let dots = ".".repeat((t * 2.0) as usize % 4);
+                                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format!("Converting{dots}"), egui::FontId::proportional(11.0), egui::Color32::from_gray(170));
+                                    ui.add(egui::Label::new(egui::RichText::new(&p.name).small().weak()).truncate());
+                                });
+                            }
+                        }
+                    }
+                });
+            }
         });
     }
 
@@ -2603,7 +2779,7 @@ impl GiockieTestApp {
             let Some(kind) = crate::backend::project::asset_kind_of(&path) else {
                 self.notices.push(Notice {
                     title: format!("取り込めませんでした: {name}"),
-                    body: "対応していないファイルです（動画: mov mp4 m4v avi mkv webm wmv ／ 画像: png jpg jpeg bmp gif webp）".to_owned(),
+                    body: "対応していないファイルです（動画: mov mp4 m4v avi mkv webm wmv ／ 画像: png jpg jpeg bmp gif webp ／ シェーダー: fs frag glsl）".to_owned(),
                     is_error: true,
                 });
                 continue;
@@ -2715,6 +2891,10 @@ impl GiockieTestApp {
                 // キャッシュをリセットして新プロジェクトに差し替え（プレイヤーは上で止めてある）
                 self.thumbnails.clear();
                 self.unconverted.clear();
+                self.shader_asset_state.clear(); // [FX] のサムネは次のフレームで頼み直す
+                if let Some(r) = &mut self.renderer {
+                    r.reset_assets(); // 素材の番号が振り直されるので、作ったシェーダーを捨てる
+                }
                 self.project = loaded;
                 self.link_bpm = None; // 開いたプロジェクトの BPM で Link のテンポを変えない（Link 中は Link の BPM に合わせる）
                 self.status_text = format!("読み込み完了: {}", zip_path.display());
@@ -2803,7 +2983,7 @@ impl GiockieTestApp {
         egui::Window::new("設定")
             .open(&mut open)
             .collapsible(false)
-            .default_size([420.0, 320.0])
+            .default_size([600.0, 460.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(
@@ -2811,6 +2991,7 @@ impl GiockieTestApp {
                         SettingsTab::Environment,
                         "環境設定",
                     );
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Shaders, "シェーダー");
                     ui.selectable_value(&mut self.settings_tab, SettingsTab::Midi, "MIDIマッピング");
                     ui.selectable_value(&mut self.settings_tab, SettingsTab::Link, "Link");
                     ui.selectable_value(
@@ -2822,6 +3003,7 @@ impl GiockieTestApp {
                 ui.separator();
                 match self.settings_tab {
                     SettingsTab::Environment => self.settings_environment(ui),
+                    SettingsTab::Shaders => self.settings_shaders(ui),
                     SettingsTab::Midi => self.settings_midi(ui),
                     SettingsTab::Link => self.settings_link(ui),
                     SettingsTab::MasterEffects => self.settings_master_effects(ui),
@@ -2831,6 +3013,240 @@ impl GiockieTestApp {
             self.save_settings(); // 閉じた時に環境設定を保存
         }
         self.settings_open = open;
+    }
+
+    // [シェーダー] PCごと（AppSettings.shader_folders / shader_scale）
+    //   指定したフォルダの ISF / Shadertoy をサムネイルで並べる。クリックで素材パレットの [FX] に入る
+    //   （コードは /hap/ にコピーしてプロジェクトに入れる → 別の PC で開いても動く）
+    fn settings_shaders(&mut self, ui: &mut egui::Ui) {
+        ui.weak("PC ごとの設定（どのプロジェクトを開いても出ます）。サムネをクリックすると素材パレットの [FX] に入ります");
+        ui.add_space(4.0);
+        let mut rescan = self.shader_lib.is_none();
+        egui::Grid::new("shader_settings")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("フォルダ");
+                ui.vertical(|ui| {
+                    let mut remove = None;
+                    for (i, f) in self.settings.shader_folders.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("×").on_hover_text("一覧から外す（フォルダの中身は消しません）").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.add(egui::Label::new(f.as_str()).truncate());
+                        });
+                    }
+                    if let Some(i) = remove {
+                        self.settings.shader_folders.remove(i);
+                        self.save_settings();
+                        rescan = true;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("フォルダを追加…").clicked()
+                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                        {
+                            let dir = dir.to_string_lossy().into_owned();
+                            if !self.settings.shader_folders.contains(&dir) {
+                                self.settings.shader_folders.push(dir);
+                                self.save_settings();
+                                rescan = true;
+                            }
+                        }
+                        if ui.button("読み直す").on_hover_text("フォルダの中を探し直して、サムネも作り直す").clicked() {
+                            self.shader_lib_thumbs.clear();
+                            rescan = true;
+                        }
+                    });
+                });
+                ui.end_row();
+
+                ui.label("解像度の上限");
+                ui.horizontal(|ui| {
+                    let out = (self.settings.output_width, self.settings.output_height);
+                    let size_text = |h: u32| {
+                        let (w, h) = shader_render_size(out, h, None);
+                        format!("{w}×{h}")
+                    };
+                    let before = self.settings.shader_max_height;
+                    egui::ComboBox::from_id_salt("shader_max_height")
+                        .selected_text(size_text(before))
+                        .show_ui(ui, |ui| {
+                            for h in SHADER_HEIGHTS {
+                                let mut text = size_text(h);
+                                if h > out.1 {
+                                    text += "（出力より大きいので出力と同じ）";
+                                }
+                                ui.selectable_value(&mut self.settings.shader_max_height, h, text);
+                            }
+                        });
+                    if self.settings.shader_max_height != before {
+                        self.save_settings();
+                    }
+                    ui.weak("（ブロックごとの解像度はこれより上にならない）");
+                })
+                .response
+                .on_hover_text(
+                    "[FX] を描く解像度の上限。素材セッティングでブロックごとにこれ以下を選べる\n\
+                     重いシェーダーは下げると軽くなる（縦が半分で約4倍速い）。描いた後で出力の大きさに引き伸ばす",
+                );
+                ui.end_row();
+            });
+        if rescan {
+            self.shader_lib = Some(crate::backend::shader_lib::scan(&self.settings.shader_folders));
+        }
+        ui.separator();
+
+        let files = self.shader_lib.clone().unwrap_or_default();
+        if files.is_empty() {
+            ui.add_space(8.0);
+            ui.weak(if self.settings.shader_folders.is_empty() {
+                "「フォルダを追加…」で ISF（.fs）や Shadertoy 形式（.frag / .glsl）の入ったフォルダを選んでください"
+            } else {
+                "シェーダーが見つかりません（.fs .frag .glsl、ISF のヘッダーがある .txt を探します）"
+            });
+            return;
+        }
+        ui.weak(format!("{} 本　／　クリックで素材パレットの [FX] へ", files.len()));
+        // 列の数はウィンドウの幅から決める（horizontal_wrapped だとウィンドウが横に伸び続けるため）
+        let gap = 8.0;
+        let cols = (((ui.available_width() + gap) / (SHADER_CELL.x + gap)).floor() as usize).clamp(1, 8);
+        egui::ScrollArea::vertical().id_salt("shader_lib").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new("shader_lib_grid").spacing([gap, gap]).show(ui, |ui| {
+                for (i, path) in files.iter().enumerate() {
+                    self.shader_lib_item(ui, path);
+                    if (i + 1) % cols == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+        });
+    }
+
+    // 設定の一覧のサムネ1つ
+    fn shader_lib_item(&mut self, ui: &mut egui::Ui, path: &std::path::Path) {
+        const CELL: egui::Vec2 = SHADER_CELL;
+        if !self.shader_lib_thumbs.contains_key(path)
+            && let Some(w) = &self.shader_thumbs
+        {
+            w.request(ThumbKey::File(path.to_path_buf()), path.to_path_buf());
+            self.shader_lib_thumbs.insert(path.to_path_buf(), ShaderThumbState::Pending);
+        }
+        let name = crate::backend::shader_lib::display_name(path);
+        let mut clicked = false;
+        ui.vertical(|ui| {
+            ui.set_width(CELL.x);
+            let state = self.shader_lib_thumbs.get(path);
+            let failed = matches!(state, Some(ShaderThumbState::Failed(_)));
+            let sense = if failed { egui::Sense::hover() } else { egui::Sense::click() };
+            let (rect, resp) = ui.allocate_exact_size(CELL, sense);
+            paint_shader_thumb(ui, rect, state);
+            if resp.hovered() && !failed {
+                ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(2.0, C_SELECT), egui::StrokeKind::Inside);
+            }
+            let tip = shader_tooltip(&name, Some(path), state);
+            clicked = resp.on_hover_text(tip).clicked();
+            ui.add(egui::Label::new(egui::RichText::new(&name).small()).truncate());
+        });
+        if clicked {
+            self.add_shader_asset(path);
+        }
+    }
+
+    // 設定の一覧で選んだシェーダーを素材パレットの [FX] に入れる（同じ中身がもう入っていれば入れない）
+    fn add_shader_asset(&mut self, path: &std::path::Path) {
+        let name = crate::backend::shader_lib::display_name(path);
+        self.ui_sel.palette_tab = AssetKind::Shader;
+        let Ok(bytes) = std::fs::read(path) else {
+            self.status_text = format!("読めませんでした: {}", path.display());
+            return;
+        };
+        let same = self.project.assets.iter().find(|a| {
+            a.kind == AssetKind::Shader && std::fs::read(self.workspace_dir.join(&a.source)).is_ok_and(|b| b == bytes)
+        });
+        if same.is_some() {
+            self.status_text = format!("「{name}」はもう素材パレットに入っています");
+            return;
+        }
+        match crate::backend::project::import_shader(path, &self.workspace_dir) {
+            Ok(mut asset) => {
+                asset.id = AssetId(self.project.assets.iter().map(|a| a.id.0).max().unwrap_or(0) + 1);
+                // 設定の一覧のサムネをそのまま使う（無ければ作る）
+                if let Some(ShaderThumbState::Ready { tex, description, credit, has_image_input }) = self.shader_lib_thumbs.get(path) {
+                    self.thumbnails.insert(asset.id, tex.clone());
+                    self.shader_asset_state.insert(
+                        asset.id,
+                        ShaderThumbState::Ready {
+                            tex: tex.clone(),
+                            description: description.clone(),
+                            credit: credit.clone(),
+                            has_image_input: *has_image_input,
+                        },
+                    );
+                }
+                self.project.assets.push(asset);
+                self.status_text = format!("素材パレットの [FX] に入れました: {name}");
+            }
+            Err(e) => self.notices.push(Notice {
+                title: format!("シェーダーを入れられませんでした: {name}"),
+                body: e,
+                is_error: true,
+            }),
+        }
+    }
+
+    // [FX] のサムネイル：出来たものを受け取る・素材パレットの分を頼む・描けなかったシェーダーをお知らせに出す（毎フレーム）
+    fn poll_shader_thumbs(&mut self, ctx: &egui::Context) {
+        let Some(worker) = &mut self.shader_thumbs else { return };
+        for done in worker.poll() {
+            let state = match done.result {
+                Ok(t) => {
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [crate::backend::shader_lib::THUMB_W as usize, crate::backend::shader_lib::THUMB_H as usize],
+                        &t.rgba,
+                    );
+                    let tex = ctx.load_texture("shader_thumb", img, egui::TextureOptions::LINEAR);
+                    ShaderThumbState::Ready {
+                        tex,
+                        description: t.description,
+                        credit: t.credit,
+                        has_image_input: t.has_image_input,
+                    }
+                }
+                Err(e) => ShaderThumbState::Failed(e),
+            };
+            match done.key {
+                ThumbKey::File(p) => {
+                    if self.shader_lib_thumbs.contains_key(&p) {
+                        self.shader_lib_thumbs.insert(p, state);
+                    }
+                }
+                // 別のプロジェクトを開いた後に届いた古いもの（頼み直していない番号）は捨てる
+                ThumbKey::Asset(id) if self.shader_asset_state.contains_key(&id) => {
+                    if let ShaderThumbState::Ready { tex, .. } = &state {
+                        self.thumbnails.insert(id, tex.clone());
+                    }
+                    self.shader_asset_state.insert(id, state);
+                }
+                ThumbKey::Asset(_) => {}
+            }
+        }
+        // 素材パレットの [FX] でサムネがまだのもの（プロジェクトを開いた時・D&D した時）
+        for a in self.project.assets.iter().filter(|a| a.kind == AssetKind::Shader) {
+            if !self.shader_asset_state.contains_key(&a.id) {
+                worker.request(ThumbKey::Asset(a.id), self.workspace_dir.join(&a.source));
+                self.shader_asset_state.insert(a.id, ShaderThumbState::Pending);
+            }
+        }
+        // 合成で作れなかったシェーダー
+        let errors = self.renderer.as_mut().map(|r| r.take_shader_errors()).unwrap_or_default();
+        for (id, e) in errors {
+            self.notices.push(Notice {
+                title: format!("シェーダーを描けません: {}", self.asset_name(id)),
+                body: e.lines().take(12).collect::<Vec<_>>().join("\n"),
+                is_error: true,
+            });
+        }
     }
 
     fn settings_environment(&mut self, ui: &mut egui::Ui) {
@@ -3304,6 +3720,13 @@ impl GiockieTestApp {
             master_effects: &self.project.master_effects,
             master_opacity: self.project.master_opacity,
             time_sec: ctx.input(|i| i.time) as f32,
+            assets: &self.project.assets,
+            workspace: &self.workspace_dir,
+            beat: self.beat.total_beats,
+            bpm: self.project.bpm,
+            bar_beats: self.settings.link_quantum,
+            dt_sec: ctx.input(|i| i.stable_dt),
+            shader_max_height: self.settings.shader_max_height,
         };
         self.outputs = renderer.render_frame(&input, frames);
     }
@@ -3335,6 +3758,9 @@ impl GiockieTestApp {
             (info.vendor, info.device)
         });
         app.sysmon = Some(crate::function::sysmon::SysMonitor::start(gpu_id));
+        // [FX] のサムネイルを作るスレッド（合成と同じ GPU を使う）
+        app.shader_thumbs =
+            cc.wgpu_render_state.as_ref().map(|s| ShaderThumbWorker::start(s.device.clone(), s.queue.clone()));
         app
     }
 }
@@ -3362,6 +3788,7 @@ impl eframe::App for GiockieTestApp {
         self.midi_spots.clear();
         self.poll_standby();
         self.handle_file_drop(&ctx);
+        self.poll_shader_thumbs(&ctx);
         self.handle_shortcuts(&ctx);
         self.show_notices(&ctx);
         self.settings_window(&ctx);

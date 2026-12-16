@@ -20,6 +20,7 @@ use zip::{CompressionMethod, ZipWriter};
 // 取り込める拡張子（小文字）
 const VIDEO_EXTS: &[&str] = &["mov", "mp4", "m4v", "avi", "mkv", "webm", "wmv"];
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif", "webp"];
+const SHADER_DROP_EXTS: &[&str] = &["fs", "frag", "glsl"]; // D&D でも [FX] に入る（.txt は設定の一覧からだけ）
 
 // AppData\Local\giockie-vj\workspace を取得（無ければ作る）
 pub fn get_workspace_dir() -> PathBuf {
@@ -69,6 +70,8 @@ pub fn asset_kind_of(path: &Path) -> Option<AssetKind> {
         Some(AssetKind::Hap)
     } else if IMAGE_EXTS.contains(&ext.as_str()) {
         Some(AssetKind::Pic)
+    } else if SHADER_DROP_EXTS.contains(&ext.as_str()) {
+        Some(AssetKind::Shader)
     } else {
         None
     }
@@ -162,6 +165,19 @@ pub fn import_to_hap_detailed(src_path: &Path, workspace: &Path) -> Result<Impor
         },
         warning,
     })
+}
+
+// シェーダー（[FX]）を /hap/ にコピーして素材にする（設定のシェーダー一覧から選んだ時）
+//   コードごとプロジェクトに入るので、別の PC で開いても動く。元のファイルを後で直しても、こちらは変わらない
+//   小さいファイルなので UI スレッドから呼んでよい
+pub fn import_shader(src_path: &Path, workspace: &Path) -> Result<AssetData, String> {
+    let hap_dir = workspace.join("hap");
+    fs::create_dir_all(&hap_dir).map_err(|e| format!("hapフォルダ作成失敗: {e}"))?;
+    let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("shader");
+    let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("fs");
+    let dest_name = unique_name(&hap_dir, stem, ext);
+    fs::copy(src_path, hap_dir.join(&dest_name)).map_err(|e| format!("コピー失敗: {e}"))?;
+    Ok(AssetData { id: AssetId(0), kind: AssetKind::Shader, source: format!("hap/{dest_name}") })
 }
 
 // 別スレッドでの取り込み結果
