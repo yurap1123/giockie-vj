@@ -228,7 +228,7 @@ MIDI（src/function/midi.rs ＋ app.rs）
     MidiSource { device: ポート名, channel: 0〜15, kind: MidiKind（Cc / Note）, number: u8 }
     MidiBinding { source: MidiSource, target: MidiTarget }
       1つの MidiSource → 複数の MidiTarget を動かせる。1つの MidiTarget に MidiSource は1つだけ
-      （MIDI Learn で別のつまみを割り当てようとするとエラー：midi_learn_error に入れて案内に出す）
+      （MIDI Learn で別のつまみを割り当てると、その MidiBinding の source を新しいつまみに書き換える＝付け替え）
     MidiTarget：トラック・シーン・Mod・マスターエフェクトは「位置」で指す（環境設定なのでどのプロジェクトでも同じ位置を動かす）
         Value(ModTarget)　値で動かす：A/B フェーダー・トラック Opacity・マスターOpacity・ブロック切り替え・マスターエフェクトのノブ
                           （Project::set_target_value を Mod と共通で使う）

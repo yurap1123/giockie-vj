@@ -77,7 +77,6 @@ pub struct GiockieTestApp {
     pub midi_last: Option<String>,            // 最後に届いた MIDI（確認用の表示）
     pub midi_values: HashMap<MidiSource, f32>, // つまみの1つ前の位置（ソフトテイクオーバー用）
     pub midi_sent: HashMap<MidiTarget, f32>, // MIDI で最後に書き込んだ値（今の値がこれのまま = つかんだまま）
-    pub midi_learn_error: Option<String>,    // MIDI Learn で割り当てられなかった理由（次にクリックするまで出す）
     // ---- Ableton Link ----
     pub link: LinkEngine,
     pub link_status: Option<LinkStatus>, // このフレームの Link の状態（オフなら None）
@@ -249,7 +248,6 @@ impl Default for GiockieTestApp {
             midi_last: None,
             midi_values: HashMap::new(),
             midi_sent: HashMap::new(),
-            midi_learn_error: None,
             link: LinkEngine::default(),
             link_status: None,
             link_bpm: None,
@@ -1463,9 +1461,6 @@ impl GiockieTestApp {
                      1つのつまみで何か所でも動かせる ／ 右クリックで割り当てを外す ／ [MIDI] か Esc で終了"
                 .to_owned(),
         };
-        if let Some(e) = &self.midi_learn_error {
-            msg.push_str(&format!("\n✖ {e}"));
-        }
         if !any_device {
             msg.push_str("\n⚠ MIDI デバイスがつながっていません（設定 → 環境設定 で選ぶ）");
         } else if let Some(last) = &self.midi_last {
@@ -1495,10 +1490,8 @@ impl GiockieTestApp {
         }
         if let Some(t) = click.left {
             self.midi_learn_target = Some(t);
-            self.midi_learn_error = None;
         }
         if let Some(t) = click.right {
-            self.midi_learn_error = None;
             self.settings.midi_bindings.retain(|b| b.target != t);
             self.save_settings();
         }
@@ -1523,23 +1516,18 @@ impl GiockieTestApp {
                 if ev.source.kind == MidiKind::Note && !ev.on {
                     continue;
                 }
-                // 1つのつまみで何か所でも動かせる。1か所に2つのつまみはエラー（先に右クリックで外す）
-                let label = |p: &Self| midi_target_label(&target, &p.project.master_effects);
-                match self.settings.midi_bindings.iter().find(|b| b.target == target) {
-                    Some(b) if b.source != ev.source => {
-                        self.midi_learn_error = Some(format!(
-                            "「{}」にはもう {} が割り当てられています（右クリックで外してから）",
-                            label(self),
-                            b.source.label()
-                        ));
+                // 1つのつまみで何か所でも動かせる。1か所には1つだけ（もう割り当てがあれば新しいつまみに付け替える）
+                match self.settings.midi_bindings.iter_mut().find(|b| b.target == target) {
+                    Some(b) if b.source == ev.source => {} // 同じ割り当て済み
+                    Some(b) => {
+                        b.source = ev.source.clone();
+                        self.save_settings();
                     }
-                    Some(_) => {} // 同じ割り当て済み
                     None => {
                         self.settings.midi_bindings.push(MidiBinding {
                             source: ev.source.clone(),
                             target,
                         });
-                        self.midi_learn_error = None;
                         self.save_settings();
                     }
                 }
