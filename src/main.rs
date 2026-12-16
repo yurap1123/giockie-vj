@@ -1,9 +1,12 @@
 mod app; // ← src/app.rs を読み込む宣言（C++の #include に相当）
 mod clock; // BPM・tap・LFO
 mod gpu; // GPU の部品（BlendPass 2→1 / EffectPass 1→1）
+mod link; // Ableton Link（テンポ同期）
+mod midi; // MIDI 入力（midir）
 mod player; //playerをインクルード
 mod project; // 保存・ファイル管理
 mod render; // GPU 合成
+mod settings; // 環境設定（settings.json）の読み書き
 mod types; //typesをインクルード
 
 use app::GiockieTestApp;

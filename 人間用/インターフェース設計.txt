@@ -172,10 +172,59 @@ GPU 合成（src/render.rs）
 環境設定（PCごと。AppData の settings.json）
     AppSettings { output_width, output_height（出力解像度。初期値 1920×1080）,
                   mute_mode: MuteMode（StopPlayback 再生を止める / HideOnly 描画しないだけ）,
-                  effect_presets: Vec<EffectPreset> }　環境設定○（プロジェクトには入らない）
-    TODO：MIDI の割り当て、Link の設定。settings.json の読み書きはまだ
+                  effect_presets: Vec<EffectPreset>,
+                  midi_inputs: Vec<String>（使う MIDI デバイスのポート名。複数可）,
+                  midi_bindings: Vec<MidiBinding> }　環境設定○（プロジェクトには入らない）
+    読み書きは src/settings.rs：settings::load()（起動時。無い・壊れていたら初期値）/ settings::save(&AppSettings)
+      場所：AppData\Roaming\giocatories\giockie-vj\config\settings.json
+      保存するとき：設定ウィンドウを閉じた時、MIDI の割り当てを足した・外した時、アプリ終了時（App::on_exit）
+    link_enabled: bool（Ableton Link に参加するか）/ link_quantum: f64（初期値 4）も AppSettings に入っている
+Ableton Link（src/link.rs）
+    ライブラリ：third_party/ableton-link-rs（crates.io の ableton-link-rs 0.1.2 を Windows で公式の Link とつながるよう直したコピー。GPL-3.0）
+      直した所は third_party/ableton-link-rs/Cargo.toml の先頭に書いてある
+    GiockieTestApp.link: LinkEngine　保存×
+      set_enabled(on, bpm)　初めてオンにした時に tokio ランタイム（2スレッド）と BasicLink を作る。一度もオンにしなければネットワークに出ない
+      status(quantum) -> Option<LinkStatus { peers, tempo, beat, phase（0〜quantum） }>　オフなら None
+      set_tempo(bpm)　セッションのテンポを変える
+    GiockieTestApp.link_status: Option<LinkStatus>（このフレームの状態）/ link_bpm: Option<f32>　保存×
+    毎フレーム update_link()：project.bpm が link_bpm と違えば（BPM 欄・tap で変えた）先に set_tempo
+      → status を読んで project.bpm を Link の BPM にする → ClockEngine::follow_link(bpm, beat, phase) で BeatClock を作る
+      （Link オフのときは今まで通り ClockEngine::update）
+    プロジェクトを開いた時は link_bpm = None にして、開いたプロジェクトの BPM を Link に送らない
+MIDI（src/midi.rs ＋ app.rs）
+    GiockieTestApp.midi: MidiEngine　保存×
+      refresh(&入力デバイス名)　デバイス一覧を調べ直して開き直す（起動時と [再読み込み]）
+      sync(&入力デバイス名)　　 チェックを付けた／外したデバイスだけ開く・閉じる（開けなかったものは次の refresh まで開き直さない）
+      poll() -> Vec<MidiEvent>　midir のコールバック（別スレッド）からチャンネルで届いた操作を取り出す
+      parse_message(デバイス名, バイト列) -> Option<MidiEvent>　CC とノートだけ（ノートオン ベロシティ0 = ノートオフ）
+    MidiEvent { source: MidiSource, value: 0.0〜1.0（CC の値 / ベロシティ。ノートオフは 0）, on: bool（CC は 64 以上） }
+    MidiSource { device: ポート名, channel: 0〜15, kind: MidiKind（Cc / Note）, number: u8 }
+    MidiBinding { source: MidiSource, target: MidiTarget }
+      1つの MidiSource → 複数の MidiTarget を動かせる。1つの MidiTarget に MidiSource は1つだけ
+      （MIDI Learn で別のつまみを割り当てようとするとエラー：midi_learn_error に入れて案内に出す）
+    MidiTarget：トラック・シーン・Mod・マスターエフェクトは「位置」で指す（環境設定なのでどのプロジェクトでも同じ位置を動かす）
+        Value(ModTarget)　値で動かす：A/B フェーダー・トラック Opacity・マスターOpacity・ブロック切り替え・マスターエフェクトのノブ
+                          （Project::set_target_value を Mod と共通で使う）
+        ModValue(Mod の番号)　マニュアル Mod のつまみ
+        ボタン（押した瞬間に1回）：TrackMute / TrackSolo（反転）、Slot { deck, track, slot }（そのブロックを再生）、
+                                  Scene(左から何番目)（シーンタブを押したのと同じ。Standby → もう一度で切り替え）、Tap、
+                                  MasterEffectOn { slot }（ON/OFF 反転）
+    毎フレーム handle_midi() → apply_mods() の順。Mod がアサインされている所は Mod が勝つ
+    ソフトテイクオーバー（値で動かすもの・CC のとき）：midi::soft_takeover(今の値, つまみの位置, 1つ前の位置, 前回書いた値)
+      今の値は Project::target_value（None = 値が無い → すぐ動かす）
+      GiockieTestApp.midi_values: つまみの1つ前の位置 / midi_sent: MidiTarget ごとに MIDI で最後に書いた値　保存×
+      今の値が midi_sent のまま = つかんだまま。違えば（画面や Mod が変えた）PICKUP_RANGE（1.5/127）以内に来るか、またぐまで動かさない
+    ロック中のトラックは MIDI でも動かない
+    MIDI Learn：GiockieTestApp.midi_learn: bool / midi_learn_target: Option<MidiTarget> / midi_spots　保存×
+      [MIDI]（中段の BPM の隣。[MIDI] [Link] の順）を押す → 画面がグレー（Mod の Listen と同じ spot_overlay）→ 光る所をクリックで選ぶ（オレンジ）
+      → コントローラーを動かすと割り当て。続けて何か所でも割り当てられる。割り当て済みの所には CC21 などの札が出る
+      右クリック：その場所の割り当てを外す。Esc：選び直し → もう一度で終了。[MIDI] でも終了
+      MIDI Learn 中に場所を選んでいる間は、届いた MIDI で値を動かさない（割り当てに使う）
+      Mod の Listen とは同時に使わない（片方を始めるともう片方は終わる）
 設定ウィンドウ
-    GiockieTestApp.settings_open: bool / settings_tab: SettingsTab（Environment / MasterEffects）　保存×
+    GiockieTestApp.settings_open: bool / settings_tab: SettingsTab（Environment / Midi / Link / MasterEffects）　保存×
+    環境設定のタブ：MIDI デバイスのチェック（複数可。接続中 / 開けません / 未接続）と [再読み込み]
+    MIDIマッピングのタブ：割り当ての一覧（割り当て先・デバイス ch CC/Note 番号・×）と [MIDI Learn を始める]
     開く場所：そざい setting の見出しの右端 [設定]（環境設定のタブ）、Efect（Master）の横 [編集]（マスターエフェクトのタブ）
     出力解像度は変えるとすぐ合成用テクスチャが作り直される。Mute の動作はまだ動作に反映していないので押せない
 UIの「今どこを選択中か」

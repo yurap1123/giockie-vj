@@ -8,6 +8,8 @@
 // 今は「見た目だけ」。映像・保存・BPM は各チームのスタブ関数を呼んでいるだけ
 
 use crate::clock::{BeatClock, ClockEngine};
+use crate::link::{LinkEngine, LinkStatus};
+use crate::midi::{MidiEngine, MidiEvent, soft_takeover};
 use crate::player::{PlayManager, StandbyResult, start_standby_preload};
 use crate::render::{RenderInput, RenderOutputs, VjRenderer};
 use crate::types::*;
@@ -46,6 +48,7 @@ const C_SOLO: egui::Color32 = egui::Color32::from_rgb(220, 170, 40);
 const C_MUTE: egui::Color32 = egui::Color32::from_rgb(200, 70, 70);
 const C_ACTIVE: egui::Color32 = egui::Color32::from_rgb(255, 170, 0);
 const C_SELECT: egui::Color32 = egui::Color32::from_rgb(120, 180, 255);
+const C_LINK: egui::Color32 = egui::Color32::from_rgb(70, 200, 230); // Ableton Link 中（拍ランプ・Link ボタン）
 
 pub struct GiockieTestApp {
     // ---- 保存する ----
@@ -61,9 +64,24 @@ pub struct GiockieTestApp {
     pub beat: BeatClock,
     pub play: PlayManager,                 // Active シーンのプレイヤー群
     pub standby_play: Option<PlayManager>, // Standby で先読み済みのプレイヤー群（S 点灯中だけ Some）
-    pub settings: AppSettings,             // 環境設定（TODO: settings.json から読む。今は初期値）
+    pub settings: AppSettings,             // 環境設定（起動時に settings.json から読む）
     pub settings_open: bool,               // 設定ウィンドウを開いているか
     pub settings_tab: SettingsTab,         // 設定ウィンドウのどのタブを見ているか
+    // ---- MIDI ----
+    pub midi: MidiEngine,
+    pub midi_learn: bool, // MIDI Learn 中か（画面がグレーになり、割り当てられる所が光る）
+    pub midi_learn_target: Option<MidiTarget>, // MIDI Learn でクリックして選んだ所（次に動かしたつまみを割り当てる）
+    pub midi_spots: Vec<(egui::Rect, MidiTarget)>, // このフレームで描いた「MIDI を割り当てられる場所」
+    pub midi_button: Option<egui::Rect>,           // [MIDI] ボタンの場所（MIDI Learn 中も押せるように）
+    pub midi_held: HashMap<MidiSource, bool>, // ボタンが今押されているか（押した瞬間を見分ける）
+    pub midi_last: Option<String>,            // 最後に届いた MIDI（確認用の表示）
+    pub midi_values: HashMap<MidiSource, f32>, // つまみの1つ前の位置（ソフトテイクオーバー用）
+    pub midi_sent: HashMap<MidiTarget, f32>, // MIDI で最後に書き込んだ値（今の値がこれのまま = つかんだまま）
+    pub midi_learn_error: Option<String>,    // MIDI Learn で割り当てられなかった理由（次にクリックするまで出す）
+    // ---- Ableton Link ----
+    pub link: LinkEngine,
+    pub link_status: Option<LinkStatus>, // このフレームの Link の状態（オフなら None）
+    pub link_bpm: Option<f32>, // 前のフレームで Link から受け取った BPM（BPM 欄が変わったら Link に送る）
     // ---- mod ----
     pub mod_tab: usize,        // mod パネルで開いているタブ（Mod1 = 0）
     pub listen: Option<usize>, // Listen 中の Mod の番号（None = Listen していない）
@@ -92,6 +110,8 @@ pub struct PendingImport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Environment,   // 環境設定（PCごと）
+    Link,          // Ableton Link / Pioneer Beat Link（PCごと。環境設定に保存）
+    Midi,          // MIDI マッピング（PCごと。環境設定に保存）
     MasterEffects, // マスターエフェクト（プロジェクト設定）
 }
 
@@ -133,9 +153,22 @@ impl Default for GiockieTestApp {
             beat: BeatClock::default(),
             play: PlayManager::new(),
             standby_play: None,
-            settings: AppSettings::default(),
+            settings: crate::settings::load(),
             settings_open: false,
             settings_tab: SettingsTab::Environment,
+            midi: MidiEngine::new(),
+            midi_learn: false,
+            midi_learn_target: None,
+            midi_spots: Vec::new(),
+            midi_button: None,
+            midi_held: HashMap::new(),
+            midi_last: None,
+            midi_values: HashMap::new(),
+            midi_sent: HashMap::new(),
+            midi_learn_error: None,
+            link: LinkEngine::default(),
+            link_status: None,
+            link_bpm: None,
             mod_tab: 0,
             listen: None,
             mod_spots: Vec::new(),
@@ -392,17 +425,146 @@ fn lfo_graph(ui: &mut egui::Ui, lfo: &LfoSettings, pos: f32) {
     painter.circle_stroke(p, 4.0, egui::Stroke::new(1.0, egui::Color32::WHITE));
 }
 
-// Mod の Listen 中にハイライトする「アサインできる場所」を覚えておく（見えている部分だけ）
-fn add_mod_spot(
-    spots: &mut Vec<(egui::Rect, ModTarget)>,
-    ui: &egui::Ui,
-    rect: egui::Rect,
-    target: ModTarget,
-) {
+// Mod の Listen 中・MIDI Learn 中にハイライトする「アサインできる場所」を覚えておく（見えている部分だけ）
+fn add_mod_spot<T>(spots: &mut Vec<(egui::Rect, T)>, ui: &egui::Ui, rect: egui::Rect, target: T) {
     let r = rect.intersect(ui.clip_rect());
     if r.is_positive() {
         spots.push((r, target));
     }
+}
+
+// spot_overlay でクリックされたもの
+struct OverlayClick<T> {
+    left: Option<T>,  // 左クリックした場所
+    right: Option<T>, // 右クリックした場所
+    button: bool,     // トグルボタン（Listen / MIDI）を押した
+}
+
+// 画面全体を薄いグレーにして、spots を光らせる（Mod の Listen と MIDI Learn で共通）
+//   button   … グレーの上からでも押せるトグルボタンの場所（オレンジの枠を出す）
+//   selected … オレンジで塗る場所（MIDI Learn で選んだ所）
+//   badge    … 場所の左上に出す小さい文字（MIDI の割り当て済みの CC 番号など）
+fn spot_overlay<T: Copy + PartialEq>(
+    ctx: &egui::Context,
+    id: &str,
+    spots: &[(egui::Rect, T)],
+    button: Option<egui::Rect>,
+    msg: &str,
+    selected: Option<T>,
+    badge: impl Fn(&T) -> Option<String>,
+) -> OverlayClick<T> {
+    let screen = ctx.content_rect();
+    let mut out = OverlayClick {
+        left: None,
+        right: None,
+        button: false,
+    };
+    egui::Area::new(egui::Id::NULL.with(id))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            let painter = ui.painter();
+            painter.rect_filled(
+                rect,
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(70, 70, 76, 150),
+            );
+            // 重なっていたら後に描いた方（= 手前・小さいもの）を優先
+            let hit = |p: egui::Pos2| {
+                spots
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(p))
+                    .map(|(r, t)| (*r, *t))
+            };
+            let hovered = resp.hover_pos().and_then(hit);
+            for (r, t) in spots {
+                let on = hovered.is_some_and(|(hr, _)| hr == *r);
+                let sel = selected == Some(*t);
+                let (fill, line) = if sel {
+                    (
+                        egui::Color32::from_rgba_unmultiplied(255, 170, 0, 120),
+                        C_ACTIVE,
+                    )
+                } else {
+                    let alpha = if on { 110 } else { 45 };
+                    (
+                        egui::Color32::from_rgba_unmultiplied(120, 180, 255, alpha),
+                        C_SELECT,
+                    )
+                };
+                painter.rect_filled(r.expand(2.0), 4.0, fill);
+                painter.rect_stroke(
+                    r.expand(2.0),
+                    4.0,
+                    egui::Stroke::new(if on || sel { 2.5 } else { 1.5 }, line),
+                    egui::StrokeKind::Outside,
+                );
+                if let Some(text) = badge(t) {
+                    let galley = painter.layout_no_wrap(
+                        text,
+                        egui::FontId::proportional(9.0),
+                        egui::Color32::BLACK,
+                    );
+                    let bg = egui::Rect::from_min_size(r.left_top(), galley.size() + egui::vec2(4.0, 0.0));
+                    painter.rect_filled(bg, 2.0, egui::Color32::from_rgb(255, 220, 120));
+                    painter.galley(bg.min + egui::vec2(2.0, 0.0), galley, egui::Color32::BLACK);
+                }
+            }
+            if let Some(b) = button {
+                painter.rect_stroke(
+                    b.expand(2.0),
+                    4.0,
+                    egui::Stroke::new(2.0, C_ACTIVE),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            // 案内（複数行可）
+            let pos = egui::pos2(rect.center().x, rect.bottom() - 48.0);
+            let galley = painter.layout_no_wrap(
+                msg.to_owned(),
+                egui::FontId::proportional(15.0),
+                egui::Color32::WHITE,
+            );
+            let bg = egui::Rect::from_center_size(pos, galley.size() + egui::vec2(24.0, 12.0));
+            painter.rect_filled(bg, 6.0, egui::Color32::from_black_alpha(200));
+            painter.galley(bg.center() - galley.size() / 2.0, galley, egui::Color32::WHITE);
+
+            if hovered.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let p = resp.interact_pointer_pos();
+            if resp.clicked()
+                && let Some(p) = p
+            {
+                if button.is_some_and(|b| b.contains(p)) {
+                    out.button = true;
+                } else {
+                    out.left = hit(p).map(|(_, t)| t);
+                }
+            }
+            if resp.secondary_clicked()
+                && let Some(p) = p
+            {
+                out.right = hit(p).map(|(_, t)| t);
+            }
+        });
+    out
+}
+
+// [Link] ボタン（オン中は水色）。BPM の隣
+fn link_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
+    let (fill, fg) = if on {
+        (C_LINK, egui::Color32::BLACK)
+    } else {
+        (C_BTN, egui::Color32::from_gray(200))
+    };
+    ui.add(
+        egui::Button::new(egui::RichText::new("Link").color(fg))
+            .fill(fill)
+            .small(),
+    )
 }
 
 // 角丸の四角いボタン（S / M / ■ / C / 鍵）。on のときは on_color で塗る
@@ -665,6 +827,8 @@ impl GiockieTestApp {
                 let r = opacity_bar(ui, &mut self.project.master_opacity, 320.0, 10.0)
                     .on_hover_text("マスターOpacity（Main を黒に向かって下げる）");
                 add_mod_spot(&mut self.mod_spots, ui, r.rect, ModTarget::MasterOpacity);
+                let target = MidiTarget::Value(ModTarget::MasterOpacity);
+                add_mod_spot(&mut self.midi_spots, ui, r.rect, target);
             });
             // A出力 / B出力
             ui.vertical(|ui| {
@@ -708,6 +872,7 @@ impl GiockieTestApp {
                             let r = ui.add(egui::Slider::new(&mut fx.knob, 0..=255));
                             let target = ModTarget::MasterEffect { slot: slot as u8 };
                             add_mod_spot(&mut self.mod_spots, ui, r.rect, target);
+                            add_mod_spot(&mut self.midi_spots, ui, r.rect, MidiTarget::Value(target));
                             // 数字の右：オン／オフ（オフでもノブの値は残る）
                             //   大きさは ON / OFF どちらでも同じ（「OFF」が入る幅に固定）
                             let (text, fill, fg) = if fx.enabled {
@@ -720,13 +885,14 @@ impl GiockieTestApp {
                             )
                             .fill(fill)
                             .corner_radius(4.0);
-                            if ui
+                            let r = ui
                                 .add_sized([38.0, 22.0], btn)
-                                .on_hover_text("マスターエフェクトのオン／オフ")
-                                .clicked()
-                            {
+                                .on_hover_text("マスターエフェクトのオン／オフ");
+                            if r.clicked() {
                                 fx.enabled = !fx.enabled;
                             }
+                            let target = MidiTarget::MasterEffectOn { slot: slot as u8 };
+                            add_mod_spot(&mut self.midi_spots, ui, r.rect, target);
                         });
                     }
                 });
@@ -825,6 +991,7 @@ impl GiockieTestApp {
                 self.listen_button = Some(r.rect);
                 if r.clicked() {
                     self.listen = if listening { None } else { Some(mi) };
+                    self.midi_learn = false; // MIDI Learn とは同時に使わない
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -837,7 +1004,8 @@ impl GiockieTestApp {
             // ---- 値 ----
             match &mut self.project.mods[mi].kind {
                 ModKind::Manual { value } => {
-                    ui.add(egui::Slider::new(value, 0.0..=1.0).show_value(true).text("値"));
+                    let r = ui.add(egui::Slider::new(value, 0.0..=1.0).show_value(true).text("値"));
+                    add_mod_spot(&mut self.midi_spots, ui, r.rect, MidiTarget::ModValue(mi as u8));
                 }
                 ModKind::Lfo(lfo) => {
                     let pos = crate::clock::lfo_position(lfo, &self.beat, time);
@@ -901,93 +1069,260 @@ impl GiockieTestApp {
             self.listen = None;
             return;
         }
-        let screen = ctx.content_rect();
         let spots = std::mem::take(&mut self.mod_spots);
-        let listen_btn = self.listen_button;
-        let mut clicked_target = None;
-        let mut cancel = false;
-        egui::Area::new(egui::Id::NULL.with("mod_listen_overlay"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                let painter = ui.painter();
-                painter.rect_filled(
-                    rect,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(70, 70, 76, 150),
-                );
-                let hover = resp.hover_pos();
-                // 小さいものを優先（重なっていたら後に描いた方 = 手前）
-                let hit = |p: egui::Pos2| {
-                    spots
-                        .iter()
-                        .rev()
-                        .find(|(r, _)| r.contains(p))
-                        .map(|(r, t)| (*r, *t))
-                };
-                let hovered = hover.and_then(hit);
-                for (r, _) in &spots {
-                    let on = hovered.is_some_and(|(hr, _)| hr == *r);
-                    let alpha = if on { 110 } else { 45 };
-                    painter.rect_filled(
-                        r.expand(2.0),
-                        4.0,
-                        egui::Color32::from_rgba_unmultiplied(120, 180, 255, alpha),
-                    );
-                    painter.rect_stroke(
-                        r.expand(2.0),
-                        4.0,
-                        egui::Stroke::new(if on { 2.5 } else { 1.5 }, C_SELECT),
-                        egui::StrokeKind::Outside,
-                    );
-                }
-                if let Some(b) = listen_btn {
-                    painter.rect_stroke(
-                        b.expand(2.0),
-                        4.0,
-                        egui::Stroke::new(2.0, C_ACTIVE),
-                        egui::StrokeKind::Outside,
-                    );
-                }
-                // 案内
-                let msg = format!(
-                    "Mod{} の Listen 中：光っている所をクリックでアサイン（Esc でやめる）",
-                    mi + 1
-                );
-                let pos = egui::pos2(rect.center().x, rect.bottom() - 40.0);
-                let galley = painter.layout_no_wrap(
-                    msg,
-                    egui::FontId::proportional(15.0),
-                    egui::Color32::WHITE,
-                );
-                let bg = egui::Rect::from_center_size(pos, galley.size() + egui::vec2(24.0, 12.0));
-                painter.rect_filled(bg, 6.0, egui::Color32::from_black_alpha(200));
-                painter.galley(
-                    bg.center() - galley.size() / 2.0,
-                    galley,
-                    egui::Color32::WHITE,
-                );
-
-                if hovered.is_some() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if resp.clicked()
-                    && let Some(p) = resp.interact_pointer_pos()
-                {
-                    if listen_btn.is_some_and(|b| b.contains(p)) {
-                        cancel = true;
-                    } else if let Some((_, t)) = hit(p) {
-                        clicked_target = Some(t);
-                    }
-                }
-            });
-        if cancel {
+        let msg = format!(
+            "Mod{} の Listen 中：光っている所をクリックでアサイン（Esc でやめる）",
+            mi + 1
+        );
+        let click = spot_overlay(
+            ctx,
+            "mod_listen_overlay",
+            &spots,
+            self.listen_button,
+            &msg,
+            None,
+            |_| None,
+        );
+        if click.button {
             self.listen = None;
         }
-        if let Some(t) = clicked_target {
+        if let Some(t) = click.left {
             self.project.mods[mi].add_assign(t);
             self.listen = None; // アサインしたら Listen 終了
+        }
+    }
+
+    // MIDI Learn 中：光っている所をクリックで選ぶ → コントローラーを動かすと割り当て（続けて何個でも）
+    //   右クリックでその場所の割り当てを外す。Esc は「選び直し」→ もう一度で終了。[MIDI] でも終了
+    fn midi_overlay(&mut self, ctx: &egui::Context) {
+        if !self.midi_learn {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.midi_learn_target.take().is_none() {
+                self.midi_learn = false;
+                return;
+            }
+        }
+        let spots = std::mem::take(&mut self.midi_spots);
+        let any_device = self.settings.midi_inputs.iter().any(|d| self.midi.is_connected(d));
+        let mut msg = match self.midi_learn_target {
+            Some(t) => format!(
+                "「{}」：コントローラーのつまみ／ボタンを動かすと割り当て（Esc で選び直し）",
+                midi_target_label(&t, &self.project.master_effects)
+            ),
+            None => "MIDI Learn：割り当てたい所をクリック → コントローラーを動かす\n\
+                     1つのつまみで何か所でも動かせる ／ 右クリックで割り当てを外す ／ [MIDI] か Esc で終了"
+                .to_owned(),
+        };
+        if let Some(e) = &self.midi_learn_error {
+            msg.push_str(&format!("\n✖ {e}"));
+        }
+        if !any_device {
+            msg.push_str("\n⚠ MIDI デバイスがつながっていません（設定 → 環境設定 で選ぶ）");
+        } else if let Some(last) = &self.midi_last {
+            msg.push_str(&format!("\n最後に届いた MIDI：{last}"));
+        }
+        let bindings = &self.settings.midi_bindings;
+        let badge = |t: &MidiTarget| {
+            let v: Vec<String> = bindings
+                .iter()
+                .filter(|b| b.target == *t)
+                .map(|b| b.source.short_label())
+                .collect();
+            (!v.is_empty()).then(|| v.join(","))
+        };
+        let click = spot_overlay(
+            ctx,
+            "midi_learn_overlay",
+            &spots,
+            self.midi_button,
+            &msg,
+            self.midi_learn_target,
+            badge,
+        );
+        if click.button {
+            self.midi_learn = false;
+            self.midi_learn_target = None;
+        }
+        if let Some(t) = click.left {
+            self.midi_learn_target = Some(t);
+            self.midi_learn_error = None;
+        }
+        if let Some(t) = click.right {
+            self.midi_learn_error = None;
+            self.settings.midi_bindings.retain(|b| b.target != t);
+            self.save_settings();
+        }
+    }
+
+    // 届いた MIDI を処理する（毎フレーム、Mod より先に呼ぶ。Mod がアサインされている所は Mod が勝つ）
+    fn handle_midi(&mut self) {
+        for ev in self.midi.poll() {
+            // ボタンの「押した瞬間」（押しっぱなし・離した時は動かさない）
+            let was_on = self
+                .midi_held
+                .insert(ev.source.clone(), ev.on)
+                .unwrap_or(false);
+            let pressed = ev.on && !was_on;
+            let prev_value = self.midi_values.insert(ev.source.clone(), ev.value);
+            self.midi_last = Some(ev.source.label());
+
+            // MIDI Learn で場所を選んでいる → 割り当てる（ノートは離した時のメッセージでは割り当てない）
+            if self.midi_learn
+                && let Some(target) = self.midi_learn_target
+            {
+                if ev.source.kind == MidiKind::Note && !ev.on {
+                    continue;
+                }
+                // 1つのつまみで何か所でも動かせる。1か所に2つのつまみはエラー（先に右クリックで外す）
+                let label = |p: &Self| midi_target_label(&target, &p.project.master_effects);
+                match self.settings.midi_bindings.iter().find(|b| b.target == target) {
+                    Some(b) if b.source != ev.source => {
+                        self.midi_learn_error = Some(format!(
+                            "「{}」にはもう {} が割り当てられています（右クリックで外してから）",
+                            label(self),
+                            b.source.label()
+                        ));
+                    }
+                    Some(_) => {} // 同じ割り当て済み
+                    None => {
+                        self.settings.midi_bindings.push(MidiBinding {
+                            source: ev.source.clone(),
+                            target,
+                        });
+                        self.midi_learn_error = None;
+                        self.save_settings();
+                    }
+                }
+                self.midi_learn_target = None;
+                continue;
+            }
+
+            let targets: Vec<MidiTarget> = self
+                .settings
+                .midi_bindings
+                .iter()
+                .filter(|b| b.source == ev.source)
+                .map(|b| b.target)
+                .collect();
+            for t in targets {
+                self.apply_midi(t, &ev, pressed, prev_value);
+            }
+        }
+    }
+
+    // MIDI 1つ分を割り当て先に反映（ロック中のトラックは動かさない）
+    //   値で動かすもの（CC）はソフトテイクオーバー：画面の値と同じ位置まで来てから動かし始める
+    fn apply_midi(
+        &mut self,
+        target: MidiTarget,
+        ev: &MidiEvent,
+        pressed: bool,
+        prev_value: Option<f32>,
+    ) {
+        let idx = self.active_index();
+        let locked = |p: &Project, deck: DeckSide, track: u8| {
+            p.scenes[idx]
+                .deck(deck)
+                .tracks
+                .get(track as usize)
+                .is_none_or(|t| t.locked)
+        };
+        match target {
+            MidiTarget::Value(m) => {
+                if let ModTarget::TrackOpacity { deck, track } | ModTarget::TrackBlock { deck, track } =
+                    m
+                    && locked(&self.project, deck, track)
+                {
+                    return;
+                }
+                let cur = self.project.target_value(idx, m);
+                if !self.takeover(target, cur, ev, prev_value) {
+                    return;
+                }
+                self.project.set_target_value(idx, m, ev.value);
+                if let Some(v) = self.project.target_value(idx, m) {
+                    self.midi_sent.insert(target, v); // 書いた後の値（u8 に丸めた値）を覚える
+                }
+            }
+            MidiTarget::ModValue(i) => {
+                let cur = match self.project.mods.get(i as usize).map(|m| &m.kind) {
+                    Some(ModKind::Manual { value }) => *value,
+                    _ => return,
+                };
+                if !self.takeover(target, Some(cur), ev, prev_value) {
+                    return;
+                }
+                if let Some(ModKind::Manual { value }) =
+                    self.project.mods.get_mut(i as usize).map(|m| &mut m.kind)
+                {
+                    *value = ev.value;
+                    self.midi_sent.insert(target, ev.value);
+                }
+            }
+            _ if !pressed => {} // ここから下はボタン：押した瞬間だけ
+            MidiTarget::TrackMute { deck, track } | MidiTarget::TrackSolo { deck, track } => {
+                if locked(&self.project, deck, track) {
+                    return;
+                }
+                let t = &mut self.project.scenes[idx].deck_mut(deck).tracks[track as usize];
+                if matches!(target, MidiTarget::TrackMute { .. }) {
+                    t.mute = !t.mute;
+                } else {
+                    t.solo = !t.solo;
+                }
+            }
+            MidiTarget::Slot { deck, track, slot } => {
+                if locked(&self.project, deck, track) {
+                    return;
+                }
+                self.project.scenes[idx].deck_mut(deck).tracks[track as usize]
+                    .select_slot(slot as usize);
+            }
+            MidiTarget::Scene(i) => {
+                if let Some(id) = self.project.scenes.get(i as usize).map(|s| s.id) {
+                    self.on_scene_clicked(id);
+                }
+            }
+            MidiTarget::Tap => {
+                if let Some(bpm) = self.clock.tap() {
+                    self.project.bpm = bpm;
+                }
+            }
+            MidiTarget::MasterEffectOn { slot } => {
+                if let Some(fx) = self.project.master_effects.get_mut(slot as usize) {
+                    fx.enabled = !fx.enabled;
+                }
+            }
+        }
+    }
+
+    // ソフトテイクオーバー（midi::soft_takeover）。ノート（パッド）はつまみではないのですぐ動かす
+    fn takeover(
+        &self,
+        target: MidiTarget,
+        current: Option<f32>,
+        ev: &MidiEvent,
+        prev_value: Option<f32>,
+    ) -> bool {
+        ev.source.kind == MidiKind::Note
+            || soft_takeover(
+                current,
+                ev.value,
+                prev_value,
+                self.midi_sent.get(&target).copied(),
+            )
+    }
+
+    // 環境設定を settings.json に書く（失敗したらお知らせを出す）
+    fn save_settings(&mut self) {
+        if let Err(e) = crate::settings::save(&self.settings) {
+            self.notices.push(Notice {
+                title: "環境設定を保存できませんでした".to_owned(),
+                body: e,
+                is_error: true,
+            });
         }
     }
 
@@ -1007,7 +1342,7 @@ impl GiockieTestApp {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 ui.strong("そざい setting");
-                // 画面右上：保存 / 開く / 設定ウィンドウ
+                // 画面右上：保存 / 開く / 設定ウィンドウ（MIDI と Link は BPM の隣）
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("設定")
@@ -1126,7 +1461,7 @@ impl GiockieTestApp {
         ui.horizontal(|ui| {
             let mut clicked = None;
             let mut release = false;
-            for scene in &self.project.scenes {
+            for (si, scene) in self.project.scenes.iter().enumerate() {
                 let is_active = scene.id == self.project.active_scene;
                 let standby = self.standby.as_ref().filter(|s| s.scene == scene.id);
                 let mark = match (is_active, standby.map(|s| &s.phase)) {
@@ -1140,6 +1475,7 @@ impl GiockieTestApp {
                 let r = ui
                     .selectable_label(is_active, format!("{mark} {}", scene.name))
                     .on_hover_text("クリック：Standby に読み込み / S点灯をクリック：切り替え\n右クリック：Standby 解除");
+                add_mod_spot(&mut self.midi_spots, ui, r.rect, MidiTarget::Scene(si as u8));
                 if r.clicked() {
                     clicked = Some(scene.id);
                 }
@@ -1164,20 +1500,55 @@ impl GiockieTestApp {
 
             // 右寄せで BPM バー
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // 拍ランプ：Ableton Link 中は水色で光る
+                let lamp = if self.link_status.is_some() { C_LINK } else { C_ACTIVE };
                 for i in (0..4u8).rev() {
                     let on = self.beat.beat == i;
-                    let color = if on { egui::Color32::from_rgb(255, 170, 0) } else { egui::Color32::DARK_GRAY };
+                    let color = if on { lamp } else { egui::Color32::DARK_GRAY };
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 3.0, color);
                     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, (i + 1).to_string(), egui::FontId::proportional(12.0), egui::Color32::BLACK);
                 }
-                if ui.button("tap").clicked()
+                let tap = ui.button("tap");
+                add_mod_spot(&mut self.midi_spots, ui, tap.rect, MidiTarget::Tap);
+                if tap.clicked()
                     && let Some(bpm) = self.clock.tap()
                 {
                     self.project.bpm = bpm;
                 }
                 ui.add(egui::DragValue::new(&mut self.project.bpm).speed(0.1).range(20.0..=300.0).fixed_decimals(1));
                 ui.label("BPM");
+                // BPM の隣：Link の設定へのショートカット（オン中は peer の数も出す）
+                if let Some(st) = &self.link_status {
+                    let unit = if st.peers == 1 { "peer" } else { "peers" };
+                    ui.colored_label(C_LINK, format!("{} {unit}", st.peers))
+                        .on_hover_text("Ableton Link でつながっている相手の数");
+                }
+                if link_button(ui, self.link_status.is_some())
+                    .on_hover_text("テンポ同期（Ableton Link）の設定を開く")
+                    .clicked()
+                {
+                    self.settings_open = true;
+                    self.settings_tab = SettingsTab::Link;
+                }
+                // MIDI Learn（トグル）：押すと画面がグレーになり、割り当てられる所が光る
+                let (fill, fg) = if self.midi_learn {
+                    (C_ACTIVE, egui::Color32::BLACK)
+                } else {
+                    (C_BTN, egui::Color32::from_gray(200))
+                };
+                let btn = egui::Button::new(egui::RichText::new("MIDI").color(fg))
+                    .fill(fill)
+                    .small();
+                let r = ui.add(btn).on_hover_text(
+                    "MIDI Learn：光っている所をクリック → コントローラーを動かすと割り当て\n割り当ての一覧は 設定 → MIDIマッピング",
+                );
+                self.midi_button = Some(r.rect);
+                if r.clicked() {
+                    self.midi_learn = !self.midi_learn;
+                    self.midi_learn_target = None;
+                    self.listen = None; // Mod の Listen とは同時に使わない
+                }
             });
         });
     }
@@ -1275,6 +1646,8 @@ impl GiockieTestApp {
                     *cf = 255 - v;
                 }
                 add_mod_spot(&mut self.mod_spots, ui, r.rect, ModTarget::Crossfader);
+                let target = MidiTarget::Value(ModTarget::Crossfader);
+                add_mod_spot(&mut self.midi_spots, ui, r.rect, target);
                 ui.strong("B");
             });
         });
@@ -1483,6 +1856,8 @@ impl GiockieTestApp {
         let mut select_slot = None;
         let mut set_asset: Option<(usize, Option<AssetId>)> = None;
         let mut spots: Vec<(egui::Rect, ModTarget)> = Vec::new(); // Mod のアサインできる場所
+        let mut midi: Vec<(egui::Rect, MidiTarget)> = Vec::new(); // MIDI を割り当てられる場所
+        let (deck, track_u8) = (side, t as u8);
         let mut blocks_rect = egui::Rect::NOTHING;
 
         let row = ui.horizontal_top(|ui| {
@@ -1530,6 +1905,14 @@ impl GiockieTestApp {
             );
             if r.clicked() {
                 select_track = true;
+            }
+            // LIVE のサムネ = MIDI のブロック切り替え（つまみで素材を順に切り替える）
+            if !locked {
+                let target = MidiTarget::Value(ModTarget::TrackBlock {
+                    deck,
+                    track: track_u8,
+                });
+                add_mod_spot(&mut midi, ui, rect, target);
             }
 
             // 六点：つかんで上下に動かすとトラックの順番（＝合成の順番）が変わる
@@ -1605,17 +1988,27 @@ impl GiockieTestApp {
                                         {
                                             track.deselect_slot();
                                         }
-                                        if square_button(ui, "M", BTN, track.mute, C_MUTE)
-                                            .on_hover_text("Mute")
-                                            .clicked()
-                                        {
+                                        let m = square_button(ui, "M", BTN, track.mute, C_MUTE)
+                                            .on_hover_text("Mute");
+                                        if m.clicked() {
                                             track.mute = !track.mute;
                                         }
-                                        if square_button(ui, "S", BTN, track.solo, C_SOLO)
-                                            .on_hover_text("Solo")
-                                            .clicked()
-                                        {
+                                        let s = square_button(ui, "S", BTN, track.solo, C_SOLO)
+                                            .on_hover_text("Solo");
+                                        if s.clicked() {
                                             track.solo = !track.solo;
+                                        }
+                                        if !locked {
+                                            let target = MidiTarget::TrackMute {
+                                                deck,
+                                                track: track_u8,
+                                            };
+                                            add_mod_spot(&mut midi, ui, m.rect, target);
+                                            let target = MidiTarget::TrackSolo {
+                                                deck,
+                                                track: track_u8,
+                                            };
+                                            add_mod_spot(&mut midi, ui, s.rect, target);
                                         }
                                     });
                                 },
@@ -1631,6 +2024,7 @@ impl GiockieTestApp {
                                     track: t as u8,
                                 };
                                 add_mod_spot(&mut spots, ui, r.rect, target);
+                                add_mod_spot(&mut midi, ui, r.rect, MidiTarget::Value(target));
                             }
                         });
 
@@ -1721,6 +2115,13 @@ impl GiockieTestApp {
                 if locked {
                     continue;
                 }
+                // ブロック1つ = MIDI のボタンで再生
+                let target = MidiTarget::Slot {
+                    deck,
+                    track: track_u8,
+                    slot: s as u8,
+                };
+                add_mod_spot(&mut midi, ui, rect, target);
 
                 // 右上の開放ボタン
                 if asset.is_some() {
@@ -1757,6 +2158,7 @@ impl GiockieTestApp {
             }
         });
         self.mod_spots.extend(spots);
+        self.midi_spots.extend(midi);
 
         let track = &mut self.project.scenes[idx].deck_mut(side).tracks[t];
         if let Some((s, a)) = set_asset {
@@ -1984,6 +2386,7 @@ impl GiockieTestApp {
                 self.thumbnails.clear();
                 self.unconverted.clear();
                 self.project = loaded;
+                self.link_bpm = None; // 開いたプロジェクトの BPM で Link のテンポを変えない（Link 中は Link の BPM に合わせる）
                 self.status_text = format!("読み込み完了: {}", zip_path.display());
             }
             Err(e) => {
@@ -2059,7 +2462,8 @@ impl GiockieTestApp {
     }
 
     // 設定ウィンドウ（仕様たたき台「8.設定・右上メニュー」）
-    //   [環境設定] PCごと（AppSettings）。TODO: settings.json への保存はまだ（アプリを閉じると戻る）
+    //   [環境設定] PCごと（AppSettings）。ウィンドウを閉じた時・アプリ終了時に settings.json へ保存
+    //   [MIDIマッピング] PCごと（AppSettings.midi_bindings）。割り当ての一覧と削除
     //   [マスターエフェクト] プロジェクト設定。プリセットの中身を写して Project.master_effects に並べる
     fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
@@ -2077,6 +2481,8 @@ impl GiockieTestApp {
                         SettingsTab::Environment,
                         "環境設定",
                     );
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Midi, "MIDIマッピング");
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Link, "Link");
                     ui.selectable_value(
                         &mut self.settings_tab,
                         SettingsTab::MasterEffects,
@@ -2086,14 +2492,19 @@ impl GiockieTestApp {
                 ui.separator();
                 match self.settings_tab {
                     SettingsTab::Environment => self.settings_environment(ui),
+                    SettingsTab::Midi => self.settings_midi(ui),
+                    SettingsTab::Link => self.settings_link(ui),
                     SettingsTab::MasterEffects => self.settings_master_effects(ui),
                 }
             });
+        if self.settings_open && !open {
+            self.save_settings(); // 閉じた時に環境設定を保存
+        }
         self.settings_open = open;
     }
 
     fn settings_environment(&mut self, ui: &mut egui::Ui) {
-        ui.weak("PC ごとの設定（プロジェクトには入りません）。※ まだファイルに保存されません");
+        ui.weak("PC ごとの設定（プロジェクトには入りません）。ウィンドウを閉じると保存");
         ui.add_space(4.0);
         egui::Grid::new("env_settings")
             .num_columns(2)
@@ -2135,6 +2546,54 @@ impl GiockieTestApp {
                 .on_disabled_hover_text("まだ動作に反映していません（今は「再生を止める」）");
                 ui.end_row();
 
+                ui.label("MIDI デバイス");
+                ui.vertical(|ui| {
+                    let mut changed = false;
+                    // 一覧にあるもの＋選んであるが今つながっていないもの
+                    let mut names = self.midi.ports.clone();
+                    for n in &s.midi_inputs {
+                        if !names.contains(n) {
+                            names.push(n.clone());
+                        }
+                    }
+                    if names.is_empty() {
+                        ui.weak("（MIDI デバイスが見つかりません）");
+                    }
+                    for name in names {
+                        ui.horizontal(|ui| {
+                            let mut on = s.midi_inputs.contains(&name);
+                            if ui.checkbox(&mut on, name.as_str()).changed() {
+                                if on {
+                                    s.midi_inputs.push(name.clone());
+                                } else {
+                                    s.midi_inputs.retain(|n| *n != name);
+                                }
+                                changed = true;
+                            }
+                            if on {
+                                if self.midi.is_connected(&name) {
+                                    ui.colored_label(egui::Color32::from_rgb(126, 206, 148), "接続中");
+                                } else if let Some(e) = self.midi.error(&name) {
+                                    ui.colored_label(C_MUTE, "開けません")
+                                        .on_hover_text(format!("{e}\n他のソフトが使っていると開けないことがあります"));
+                                } else {
+                                    ui.weak("未接続");
+                                }
+                            }
+                        });
+                    }
+                    if ui
+                        .small_button("再読み込み")
+                        .on_hover_text("デバイスを抜き差ししたら押す")
+                        .clicked()
+                    {
+                        self.midi.refresh(&s.midi_inputs);
+                    } else if changed {
+                        self.midi.sync(&s.midi_inputs);
+                    }
+                });
+                ui.end_row();
+
                 ui.label("エフェクトのプリセット");
                 ui.vertical(|ui| {
                     for p in &s.effect_presets {
@@ -2149,6 +2608,190 @@ impl GiockieTestApp {
                 });
                 ui.end_row();
             });
+    }
+
+    fn settings_midi(&mut self, ui: &mut egui::Ui) {
+        ui.weak("PC ごとの設定。割り当ては [MIDI] ボタン（MIDI Learn）で作る");
+        ui.horizontal(|ui| {
+            if ui
+                .button("MIDI Learn を始める")
+                .on_hover_text("光っている所をクリック → コントローラーを動かすと割り当て")
+                .clicked()
+            {
+                self.midi_learn = true;
+                self.midi_learn_target = None;
+                self.listen = None;
+                self.settings_open = false;
+                self.save_settings();
+            }
+            match &self.midi_last {
+                Some(last) => ui.weak(format!("最後に届いた MIDI：{last}")),
+                None => ui.weak("（まだ MIDI が届いていません）"),
+            };
+        });
+        ui.add_space(4.0);
+        let mut remove = None;
+        egui::ScrollArea::vertical()
+            .id_salt("midi_bindings")
+            .max_height(260.0)
+            .show(ui, |ui| {
+                egui::Grid::new("midi_binding_list")
+                    .num_columns(3)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (i, b) in self.settings.midi_bindings.iter().enumerate() {
+                            ui.label(midi_target_label(&b.target, &self.project.master_effects));
+                            ui.weak(b.source.label());
+                            if ui.small_button("×").on_hover_text("割り当てを外す").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        if self.settings.midi_bindings.is_empty() {
+            ui.weak("（割り当てなし）");
+        }
+        if let Some(i) = remove {
+            self.settings.midi_bindings.remove(i);
+            self.save_settings();
+        }
+    }
+
+    // Link のタブ：[Ableton Link] [Pioneer Beat Link]
+    fn settings_link(&mut self, ui: &mut egui::Ui) {
+        let id = egui::Id::NULL.with("link_tab_beatlink");
+        let mut beatlink = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut beatlink, false, "Ableton Link");
+            ui.selectable_value(&mut beatlink, true, "Pioneer Beat Link");
+        });
+        ui.data_mut(|d| d.insert_temp(id, beatlink));
+        ui.separator();
+        if beatlink {
+            ui.add_enabled_ui(false, |ui| {
+                let mut off = false;
+                ui.checkbox(&mut off, "Enable Beat Link");
+            });
+            ui.weak("Pioneer Beat Link（prodjlink-rs）はまだです。詳細は実装時に決めます");
+            return;
+        }
+
+        let mut on = self.settings.link_enabled;
+        if ui
+            .checkbox(&mut on, "Enable Ableton Link")
+            .on_hover_text("ネットワーク上の Link セッションに参加して、Ableton Live・Serato・Rekordbox などとテンポを合わせる")
+            .changed()
+        {
+            self.settings.link_enabled = on;
+            self.link.set_enabled(on, self.project.bpm as f64);
+            self.link_bpm = None;
+            self.save_settings();
+        }
+        if let Some(e) = self.link.error() {
+            ui.colored_label(C_MUTE, format!("Link を始められませんでした: {e}"));
+        }
+        ui.add_space(6.0);
+
+        let st = self.link_status;
+        egui::Grid::new("link_info")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Session");
+                ui.horizontal(|ui| {
+                    // 接続ランプ：灰 = オフ、黄 = オンだが相手なし、水色 = つながっている
+                    let lamp = match st {
+                        None => egui::Color32::from_gray(70),
+                        Some(s) if s.peers == 0 => C_SOLO,
+                        Some(_) => C_LINK,
+                    };
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), 5.0, lamp);
+                    match st {
+                        None => ui.weak("オフ"),
+                        Some(s) => ui.label(format!(
+                            "{} {} ・ {:.1} BPM",
+                            s.peers,
+                            if s.peers == 1 { "peer" } else { "peers" },
+                            s.tempo
+                        )),
+                    };
+                });
+                ui.end_row();
+
+                ui.label("Beat");
+                ui.horizontal(|ui| {
+                    for i in 0..4u8 {
+                        let lit = st.is_some() && self.beat.beat == i;
+                        let color = if lit { C_LINK } else { egui::Color32::DARK_GRAY };
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 3.0, color);
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            (i + 1).to_string(),
+                            egui::FontId::proportional(12.0),
+                            egui::Color32::BLACK,
+                        );
+                    }
+                });
+                ui.end_row();
+
+                ui.label("BPM");
+                ui.label(match st {
+                    Some(s) => format!("{:.2}", s.tempo),
+                    None => "-".to_owned(),
+                });
+                ui.end_row();
+
+                ui.label("beat");
+                ui.monospace(match st {
+                    Some(s) => format!("{:.2}", s.beat),
+                    None => "-".to_owned(),
+                });
+                ui.end_row();
+
+                ui.label("quantum");
+                if ui
+                    .add(egui::DragValue::new(&mut self.settings.link_quantum).range(1.0..=16.0).speed(0.05).fixed_decimals(0))
+                    .on_hover_text("何拍で1小節か。相手と小節の頭を揃える単位（ふつうは 4）")
+                    .changed()
+                {
+                    self.settings.link_quantum = self.settings.link_quantum.round();
+                }
+                ui.end_row();
+
+                ui.label("peer");
+                match st {
+                    Some(s) if s.peers > 0 => ui.colored_label(C_LINK, "あり"),
+                    Some(_) => ui.weak("なし（同じネットワークに Link を使うソフトがありません）"),
+                    None => ui.weak("-"),
+                };
+                ui.end_row();
+            });
+        ui.add_space(4.0);
+        ui.weak("Link 中は BPM と [1]〜[4] が Link に合わせて動きます。BPM 欄・tap で変えると相手にも伝わります");
+    }
+
+    // 毎フレーム：Link がオンなら BPM と拍の位置を Link に合わせる
+    //   BPM 欄・tap（・MIDI の tap）で project.bpm が変わっていたら、先に Link へ送る
+    fn update_link(&mut self) {
+        if !self.link.is_enabled() {
+            self.link_status = None;
+            self.link_bpm = None;
+            return;
+        }
+        if let Some(prev) = self.link_bpm
+            && (self.project.bpm - prev).abs() > 0.001
+        {
+            self.link.set_tempo(self.project.bpm as f64);
+        }
+        self.link_status = self.link.status(self.settings.link_quantum);
+        if let Some(st) = self.link_status {
+            self.project.bpm = st.tempo as f32;
+            self.link_bpm = Some(self.project.bpm);
+        }
     }
 
     fn settings_master_effects(&mut self, ui: &mut egui::Ui) {
@@ -2251,6 +2894,11 @@ impl GiockieTestApp {
     // 起動時に1回だけ呼ぶ。wgpu が使えれば GPU 合成を用意する
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut app = Self::default();
+        let inputs = app.settings.midi_inputs.clone();
+        app.midi.refresh(&inputs); // 環境設定で選んである MIDI デバイスを開く
+        if app.settings.link_enabled {
+            app.link.set_enabled(true, app.project.bpm as f64); // 前回オンにしていたら Link に参加
+        }
         match &cc.wgpu_render_state {
             Some(state) => {
                 app.renderer = Some(VjRenderer::new(
@@ -2271,12 +2919,20 @@ impl eframe::App for GiockieTestApp {
 
         // ---- 毎フレームの更新（各チームのスタブを呼ぶだけ） ----
         let dt = ctx.input(|i| i.stable_dt);
-        self.beat = self.clock.update(self.project.bpm, dt);
+        self.update_link();
+        self.beat = match self.link_status {
+            Some(st) => self
+                .clock
+                .follow_link(self.project.bpm, st.beat, st.phase),
+            None => self.clock.update(self.project.bpm, dt),
+        };
         // Mod の値をアサイン先に書き込む（UI と合成の両方がこの値を使う）
         let (beat, time) = (self.beat, ctx.input(|i| i.time) as f32);
+        self.handle_midi(); // MIDI → 割り当て先（Mod より先。Mod がアサインされている所は Mod が勝つ）
         self.project
             .apply_mods(|m| crate::clock::mod_value(m, &beat, time));
         self.mod_spots.clear();
+        self.midi_spots.clear();
         self.poll_standby();
         self.handle_file_drop(&ctx);
         self.handle_shortcuts(&ctx);
@@ -2319,5 +2975,10 @@ impl eframe::App for GiockieTestApp {
 
         // 全部描いた後（アサインできる場所が出そろってから）
         self.listen_overlay(&ctx);
+        self.midi_overlay(&ctx);
+    }
+
+    fn on_exit(&mut self) {
+        self.save_settings();
     }
 }

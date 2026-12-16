@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+ableton-link-rs = { path = "third_party/ableton-link-rs" } # Ableton Link（pure Rust。Windows で動くよう手を入れたコピー）
+tokio = { version = "1", features = ["rt-multi-thread"] }  # ableton-link-rs を動かす非同期ランタイム
 directories = { version = "6.0.0", default-features = false }
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts"] }
 egui-snarl = "0.13.0"

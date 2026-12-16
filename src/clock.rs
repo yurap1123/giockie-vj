@@ -52,6 +52,21 @@ impl ClockEngine {
         }
     }
 
+    // Ableton Link 中は update の代わりにこれを呼ぶ（拍の位置は Link のセッションに合わせる）
+    //   beat = セッションの拍の位置、phase = 小節の中の位置（0〜4。[1]〜[4] のランプ）
+    //   通算拍数も Link に合わせておくので、Link をオフにしてもそこから続けて進む
+    pub fn follow_link(&mut self, bpm: f32, beat: f64, phase: f64) -> BeatClock {
+        let prev = self.total_beats.floor();
+        self.total_beats = beat;
+        BeatClock {
+            bpm,
+            beat: (phase.floor().max(0.0) as u64 % 4) as u8,
+            phase: beat.rem_euclid(1.0) as f32,
+            total_beats: beat,
+            beat_changed: beat.floor() != prev,
+        }
+    }
+
     // [tap] が押されたら呼ぶ。新しい BPM が決まったら Some(bpm)
     pub fn tap(&mut self) -> Option<f32> {
         // TODO: tap_times から平均間隔を出して BPM にする

@@ -217,7 +217,7 @@ impl BeatDiv {
 // Mod のアサイン先（トラック系は Active シーンのトラックを指す）
 // 追加予定のものはここに足していく。今 Listen でアサインできるのは
 // Crossfader / TrackOpacity / MasterOpacity / TrackBlock / MasterEffect
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ModTarget {
     Crossfader, // A/B スライダー
     TrackOpacity {
@@ -779,7 +779,10 @@ pub struct AppSettings {
     pub output_height: u32,
     pub mute_mode: MuteMode,
     pub effect_presets: Vec<EffectPreset>, // エフェクトのプリセット（トラックに呼び出す／マスターにする）
-                                           // TODO: MIDI の割り当て、Link の設定
+    pub midi_inputs: Vec<String>,          // 使う MIDI デバイス（ポート名）。複数選べる
+    pub midi_bindings: Vec<MidiBinding>,   // MIDI の割り当て（MIDI Learn で作る）
+    pub link_enabled: bool,                // Ableton Link に参加するか（次に起動した時もこのまま）
+    pub link_quantum: f64,                 // 何拍で1小節か（Link の位相合わせの単位。初期値 4）
 }
 
 impl Default for AppSettings {
@@ -789,7 +792,98 @@ impl Default for AppSettings {
             output_height: 1080,
             mute_mode: MuteMode::default(),
             effect_presets: EffectPreset::builtins(),
+            midi_inputs: Vec::new(),
+            midi_bindings: Vec::new(),
+            link_enabled: false,
+            link_quantum: 4.0,
         }
+    }
+}
+
+// ---------- MIDI の割り当て（環境設定に保存） ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MidiKind {
+    Cc,   // コントロールチェンジ（つまみ・フェーダー。ボタンが CC のものもある）
+    Note, // ノート（パッド・ボタン）
+}
+
+// どのデバイスの、どのチャンネルの、どのつまみ／ボタンか
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MidiSource {
+    pub device: String, // ポート名（同じ CC 番号でもデバイスが違えば別物）
+    pub channel: u8,    // 0〜15（表示は 1〜16）
+    pub kind: MidiKind,
+    pub number: u8, // CC 番号 / ノート番号
+}
+
+impl MidiSource {
+    pub fn label(&self) -> String {
+        let k = match self.kind {
+            MidiKind::Cc => "CC",
+            MidiKind::Note => "Note",
+        };
+        format!("{} ch{} {}{}", self.device, self.channel + 1, k, self.number)
+    }
+
+    // 画面に重ねる短い表示（デバイス名なし）
+    pub fn short_label(&self) -> String {
+        let k = match self.kind {
+            MidiKind::Cc => "CC",
+            MidiKind::Note => "N",
+        };
+        format!("{}{}", k, self.number)
+    }
+}
+
+// MIDI で動かす先。トラック・シーン・Mod・マスターエフェクトは「位置」で指す
+//   1つの MidiSource で複数の MidiTarget を動かせる。1つの MidiTarget に MidiSource は1つだけ
+//   （環境設定なのでプロジェクトが変わっても同じ位置を動かす。コントローラーの並びと同じ考え方）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MidiTarget {
+    Value(ModTarget), // 値で動かすもの（A/B フェーダー、Opacity、マスターOpacity、ブロック切り替え、マスターエフェクトのノブ）
+    ModValue(u8),     // マニュアル Mod のつまみ（Mod1 = 0）
+    TrackMute { deck: DeckSide, track: u8 },
+    TrackSolo { deck: DeckSide, track: u8 },
+    Slot { deck: DeckSide, track: u8, slot: u8 }, // ブロックを押す（再生）
+    Scene(u8),                                    // シーンタブを押す（左から 0, 1, …）
+    Tap,
+    MasterEffectOn { slot: u8 }, // マスターエフェクトの ON/OFF
+}
+
+impl MidiTarget {
+    // ボタン型（押した瞬間に1回動く）か
+    pub fn is_button(&self) -> bool {
+        !matches!(self, MidiTarget::Value(_) | MidiTarget::ModValue(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MidiBinding {
+    pub source: MidiSource,
+    pub target: MidiTarget,
+}
+
+// MIDI の割り当て先の表示名（MIDI マッピングの一覧用）
+pub fn midi_target_label(t: &MidiTarget, master_effects: &[MasterEffect]) -> String {
+    let side = |d: &DeckSide| match d {
+        DeckSide::A => "A",
+        DeckSide::B => "B",
+    };
+    match t {
+        MidiTarget::Value(m) => mod_target_label(m, master_effects),
+        MidiTarget::ModValue(i) => format!("Mod{} の値", i + 1),
+        MidiTarget::TrackMute { deck, track } => format!("{}-{} Mute", side(deck), track + 1),
+        MidiTarget::TrackSolo { deck, track } => format!("{}-{} Solo", side(deck), track + 1),
+        MidiTarget::Slot { deck, track, slot } => {
+            format!("{}-{} ブロック{}", side(deck), track + 1, slot + 1)
+        }
+        MidiTarget::Scene(i) => format!("シーン {}", i + 1),
+        MidiTarget::Tap => "tap".to_owned(),
+        MidiTarget::MasterEffectOn { slot } => match master_effects.get(*slot as usize) {
+            Some(fx) => format!("FX {} ON/OFF", fx.name),
+            None => format!("FX {} ON/OFF", slot + 1),
+        },
     }
 }
 
@@ -1007,28 +1101,56 @@ impl Project {
             .flat_map(|(m, v)| m.assigns.iter().map(move |a| (*a, v)))
             .collect();
         for (a, v) in assigns {
-            let x = a.map(v);
-            let scene = &mut self.scenes[idx];
-            match a.target {
-                ModTarget::Crossfader => scene.crossfader = (x * 255.0).round() as u8,
-                ModTarget::TrackOpacity { deck, track } => {
-                    if let Some(t) = scene.deck_mut(deck).tracks.get_mut(track as usize) {
-                        t.opacity = x;
-                    }
-                }
-                ModTarget::MasterOpacity => self.master_opacity = x,
-                ModTarget::TrackBlock { deck, track } => {
-                    if let Some(t) = scene.deck_mut(deck).tracks.get_mut(track as usize) {
-                        t.block_pos = Some(x);
-                    }
-                }
-                ModTarget::MasterEffect { slot } => {
-                    if let Some(fx) = self.master_effects.get_mut(slot as usize) {
-                        fx.knob = (x * 255.0).round() as u8;
-                    }
-                }
-                ModTarget::TrackEffect { .. } | ModTarget::LfoHz(_) => {} // TODO: 第2段階・LFO 実装時
+            self.set_target_value(idx, a.target, a.map(v));
+        }
+    }
+
+    // アサイン先の今の値（0.0〜1.0）。MIDI のソフトテイクオーバーで使う
+    //   None = 値が無い（ブロックが選択なし、トラックが無いなど）→ MIDI はすぐ動かしてよい
+    pub fn target_value(&self, scene_idx: usize, target: ModTarget) -> Option<f32> {
+        let scene = self.scenes.get(scene_idx)?;
+        match target {
+            ModTarget::Crossfader => Some(scene.crossfader as f32 / 255.0),
+            ModTarget::TrackOpacity { deck, track } => {
+                scene.deck(deck).tracks.get(track as usize).map(|t| t.opacity)
             }
+            ModTarget::MasterOpacity => Some(self.master_opacity),
+            ModTarget::TrackBlock { deck, track } => {
+                scene.deck(deck).tracks.get(track as usize)?.block_pos
+            }
+            ModTarget::MasterEffect { slot } => self
+                .master_effects
+                .get(slot as usize)
+                .map(|fx| fx.knob as f32 / 255.0),
+            ModTarget::TrackEffect { .. } | ModTarget::LfoHz(_) => None,
+        }
+    }
+
+    // アサイン先 1つに値（0.0〜1.0）を書き込む（Mod と MIDI の共通）
+    pub fn set_target_value(&mut self, scene_idx: usize, target: ModTarget, x: f32) {
+        let x = x.clamp(0.0, 1.0);
+        let Some(scene) = self.scenes.get_mut(scene_idx) else {
+            return;
+        };
+        match target {
+            ModTarget::Crossfader => scene.crossfader = (x * 255.0).round() as u8,
+            ModTarget::TrackOpacity { deck, track } => {
+                if let Some(t) = scene.deck_mut(deck).tracks.get_mut(track as usize) {
+                    t.opacity = x;
+                }
+            }
+            ModTarget::MasterOpacity => self.master_opacity = x,
+            ModTarget::TrackBlock { deck, track } => {
+                if let Some(t) = scene.deck_mut(deck).tracks.get_mut(track as usize) {
+                    t.block_pos = Some(x);
+                }
+            }
+            ModTarget::MasterEffect { slot } => {
+                if let Some(fx) = self.master_effects.get_mut(slot as usize) {
+                    fx.knob = (x * 255.0).round() as u8;
+                }
+            }
+            ModTarget::TrackEffect { .. } | ModTarget::LfoHz(_) => {} // TODO: 第2段階・LFO 実装時
         }
     }
 }
