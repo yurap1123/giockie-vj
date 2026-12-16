@@ -12,8 +12,8 @@
 //      → 黒の上にマスターOpacity で重ねる → Main
 // 合成用のテクスチャはすべて出力解像度（AppSettings の output_width × output_height）。
 
-use crate::gpu::{BlendPass, CrossfadePass, EffectPass, GpuTexture};
-use crate::types::{
+use crate::backend::gpu::{BlendPass, CrossfadePass, EffectPass, GpuTexture};
+use crate::backend::types::{
     AssetId, BlendMode, DeckSide, EffectKind, MasterEffect, SceneData, TRACKS_PER_DECK, Transform2D, VideoFrame,
     moved_index,
 };

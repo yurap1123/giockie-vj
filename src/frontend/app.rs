@@ -7,12 +7,12 @@
 //
 // 今は「見た目だけ」。映像・保存・BPM は各チームのスタブ関数を呼んでいるだけ
 
-use crate::clock::{BeatClock, ClockEngine};
-use crate::link::{LinkEngine, LinkStatus};
-use crate::midi::{MidiEngine, MidiEvent, soft_takeover};
-use crate::player::{PlayManager, StandbyResult, start_standby_preload};
-use crate::render::{RenderInput, RenderOutputs, VjRenderer};
-use crate::types::*;
+use crate::function::clock::{BeatClock, ClockEngine};
+use crate::function::link::{LinkEngine, LinkStatus};
+use crate::function::midi::{MidiEngine, MidiEvent, soft_takeover};
+use crate::backend::player::{PlayManager, StandbyResult, start_standby_preload};
+use crate::backend::render::{RenderInput, RenderOutputs, VjRenderer};
+use crate::backend::types::*;
 use eframe::egui;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -89,7 +89,7 @@ pub struct GiockieTestApp {
     pub fullscreen_shared: std::sync::Arc<std::sync::Mutex<FullscreenShared>>, // 出力ウィンドウに渡す値（別に描くので共有する）
     pub fullscreen_close: std::sync::Arc<std::sync::atomic::AtomicBool>, // 出力ウィンドウで Esc が押された
     // ---- 負荷の表示（出力の右） ----
-    pub sysmon: Option<crate::sysmon::SysMonitor>, // CPU・RAM・GPU・VRAM（別スレッドで 0.5 秒ごと）
+    pub sysmon: Option<crate::function::sysmon::SysMonitor>, // CPU・RAM・GPU・VRAM（別スレッドで 0.5 秒ごと）
     pub perf: PerfMeter,                           // FPS・遅延（描画側で数える）
     // ---- Efect パネル ----
     pub fx_master: bool,       // true = マスターエフェクトを出す（[M]）、false = 選択中のトラックのエフェクト
@@ -105,8 +105,8 @@ pub struct GiockieTestApp {
     pub outputs: RenderOutputs,
     pub status_text: String,
     // D&D の取り込み（別スレッド）の結果受け取り口と、処理中の件数
-    pub import_tx: Sender<crate::project::ImportResult>,
-    pub import_rx: Receiver<crate::project::ImportResult>,
+    pub import_tx: Sender<crate::backend::project::ImportResult>,
+    pub import_rx: Receiver<crate::backend::project::ImportResult>,
     pub importing: Vec<PendingImport>, // 取り込み中（素材パレットに「Converting」の四角を出す）
     pub next_import_job: u64,
     pub unconverted: std::collections::HashSet<AssetId>, // HAP に変換できなかった素材（⚠ を付ける）
@@ -147,11 +147,11 @@ pub struct PerfMeter {
 
 impl PerfMeter {
     // 毎フレーム呼ぶ。now = ctx の時刻、cpu = 前のフレームの処理時間（eframe の cpu_usage）
-    pub fn tick(&mut self, now: f64, cpu: Option<f32>, sys: Option<&crate::sysmon::SysMonitor>) {
+    pub fn tick(&mut self, now: f64, cpu: Option<f32>, sys: Option<&crate::function::sysmon::SysMonitor>) {
         self.frames += 1;
         self.cpu_sum += cpu.unwrap_or(0.0);
         let elapsed = now - self.since;
-        if elapsed < crate::sysmon::INTERVAL.as_secs_f64() && !self.text.is_empty() {
+        if elapsed < crate::function::sysmon::INTERVAL.as_secs_f64() && !self.text.is_empty() {
             return;
         }
         let fps = self.frames as f64 / elapsed.max(1e-6);
@@ -159,7 +159,7 @@ impl PerfMeter {
         (self.since, self.frames, self.cpu_sum) = (now, 0, 0.0);
 
         // 出力の幅（320）に入るよう、RAM・VRAM は使用率（%）で出し、GB はホバーの説明に出す
-        let os = crate::platform::Os::current();
+        let os = crate::function::platform::Os::current();
         let stats = sys.and_then(|s| s.latest());
         let s = stats.as_ref();
         let pct = |used: Option<u64>, total: Option<u64>| match (used, total) {
@@ -167,7 +167,7 @@ impl PerfMeter {
             _ => "-".to_owned(),
         };
         let gb = |used: Option<u64>, total: Option<u64>| match (used, total) {
-            (Some(u), Some(t)) => crate::sysmon::gb_pair(u, t),
+            (Some(u), Some(t)) => crate::function::sysmon::gb_pair(u, t),
             _ => "-".to_owned(),
         };
         let cpu = s.map_or("-".to_owned(), |s| format!("{:.0}%", s.cpu));
@@ -209,7 +209,7 @@ pub struct Notice {
 impl Default for GiockieTestApp {
     fn default() -> Self {
         // ※アプリ起動時に1回だけ ffmpeg.exe を準備する
-        let ffmpeg_status = match crate::player::ensure_ffmpeg() {
+        let ffmpeg_status = match crate::backend::player::ensure_ffmpeg() {
             Ok(()) => "Ready".to_owned(),
             Err(e) => format!("ffmpeg を用意できませんでした（動画が再生できません）: {e}"),
         };
@@ -222,7 +222,7 @@ impl Default for GiockieTestApp {
             unconverted: std::collections::HashSet::new(),
             notices: Vec::new(),
             project: Project::default(),
-            workspace_dir: crate::project::get_workspace_dir(),
+            workspace_dir: crate::backend::project::get_workspace_dir(),
             ui_sel: UiSelection {
                 selected_deck: DeckSide::A,
                 selected_track: 0,
@@ -237,7 +237,7 @@ impl Default for GiockieTestApp {
             beat: BeatClock::default(),
             play: PlayManager::new(),
             standby_play: None,
-            settings: crate::settings::load(),
+            settings: crate::backend::settings::load(),
             settings_open: false,
             settings_tab: SettingsTab::Environment,
             midi: MidiEngine::new(),
@@ -488,7 +488,7 @@ fn lfo_graph(ui: &mut egui::Ui, lfo: &LfoSettings, pos: f32) {
     let pts: Vec<egui::Pos2> = (0..=n)
         .map(|i| {
             let x = i as f32 / n as f32;
-            to_screen(x, crate::clock::lfo_shape(lfo, x))
+            to_screen(x, crate::function::clock::lfo_shape(lfo, x))
         })
         .collect();
 
@@ -515,7 +515,7 @@ fn lfo_graph(ui: &mut egui::Ui, lfo: &LfoSettings, pos: f32) {
     painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, LINE)));
 
     // 今の位置の点
-    let p = to_screen(pos, crate::clock::lfo_shape(lfo, pos));
+    let p = to_screen(pos, crate::function::clock::lfo_shape(lfo, pos));
     painter.circle_filled(p, 4.0, LINE);
     painter.circle_stroke(p, 4.0, egui::Stroke::new(1.0, egui::Color32::WHITE));
 }
@@ -1356,7 +1356,7 @@ impl GiockieTestApp {
                     add_mod_spot(&mut self.midi_spots, ui, r.rect, MidiTarget::ModValue(mi as u8));
                 }
                 ModKind::Lfo(lfo) => {
-                    let pos = crate::clock::lfo_position(lfo, &self.beat, time);
+                    let pos = crate::function::clock::lfo_position(lfo, &self.beat, time);
                     lfo_controls(ui, lfo, pos);
                 }
             }
@@ -1665,7 +1665,7 @@ impl GiockieTestApp {
 
     // 環境設定を settings.json に書く（失敗したらお知らせを出す）
     fn save_settings(&mut self) {
-        if let Err(e) = crate::settings::save(&self.settings) {
+        if let Err(e) = crate::backend::settings::save(&self.settings) {
             self.notices.push(Notice {
                 title: "環境設定を保存できませんでした".to_owned(),
                 body: e,
@@ -2623,7 +2623,7 @@ impl GiockieTestApp {
         });
         for path in dropped {
             let name = file_name(&path);
-            let Some(kind) = crate::project::asset_kind_of(&path) else {
+            let Some(kind) = crate::backend::project::asset_kind_of(&path) else {
                 self.notices.push(Notice {
                     title: format!("取り込めませんでした: {name}"),
                     body: "対応していないファイルです（動画: mov mp4 m4v avi mkv webm wmv ／ 画像: png jpg jpeg bmp gif webp）".to_owned(),
@@ -2633,7 +2633,7 @@ impl GiockieTestApp {
             };
             let job = self.next_import_job;
             self.next_import_job += 1;
-            crate::project::start_import(
+            crate::backend::project::start_import(
                 job,
                 path,
                 self.workspace_dir.clone(),
@@ -2702,7 +2702,7 @@ impl GiockieTestApp {
             return;
         };
 
-        match crate::project::save_zip(&self.project, &self.workspace_dir, &save_path) {
+        match crate::backend::project::save_zip(&self.project, &self.workspace_dir, &save_path) {
             Ok(()) => {
                 self.status_text = format!("保存完了: {}", save_path.display());
             }
@@ -2733,7 +2733,7 @@ impl GiockieTestApp {
         self.standby_play = None;
         self.play = PlayManager::new();
 
-        match crate::project::load_zip(&zip_path, &self.workspace_dir) {
+        match crate::backend::project::load_zip(&zip_path, &self.workspace_dir) {
             Ok(loaded) => {
                 // キャッシュをリセットして新プロジェクトに差し替え（プレイヤーは上で止めてある）
                 self.thumbnails.clear();
@@ -2891,9 +2891,9 @@ impl GiockieTestApp {
                 ui.label("全画面出力");
                 ui.vertical(|ui| {
                     // 保存しない（起動するたびにオフ）。一覧は毎回取り直すので抜き差ししてもそのまま選べる
-                    let screens = crate::screens::list(self.main_hwnd);
+                    let screens = crate::frontend::screens::list(self.main_hwnd);
                     let warn = egui::Color32::from_rgb(255, 200, 60);
-                    let text = |sc: &crate::screens::Screen| {
+                    let text = |sc: &crate::frontend::screens::Screen| {
                         if sc.current {
                             egui::RichText::new(format!("{} [⚠ 現在の操作画面]", sc.label())).color(warn)
                         } else {
@@ -3344,7 +3344,7 @@ impl GiockieTestApp {
     // 起動時に1回だけ呼ぶ。wgpu が使えれば GPU 合成を用意する
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut app = Self::default();
-        app.main_hwnd = crate::screens::window_handle_of(cc);
+        app.main_hwnd = crate::frontend::screens::window_handle_of(cc);
         let inputs = app.settings.midi_inputs.clone();
         app.midi.refresh(&inputs); // 環境設定で選んである MIDI デバイスを開く
         if app.settings.link_enabled {
@@ -3365,7 +3365,7 @@ impl GiockieTestApp {
             let info = s.adapter.get_info();
             (info.vendor, info.device)
         });
-        app.sysmon = Some(crate::sysmon::SysMonitor::start(gpu_id));
+        app.sysmon = Some(crate::function::sysmon::SysMonitor::start(gpu_id));
         app
     }
 }
@@ -3388,7 +3388,7 @@ impl eframe::App for GiockieTestApp {
         let (beat, time) = (self.beat, ctx.input(|i| i.time) as f32);
         self.handle_midi(); // MIDI → 割り当て先（Mod より先。Mod がアサインされている所は Mod が勝つ）
         self.project
-            .apply_mods(|m| crate::clock::mod_value(m, &beat, time));
+            .apply_mods(|m| crate::function::clock::mod_value(m, &beat, time));
         self.mod_spots.clear();
         self.midi_spots.clear();
         self.poll_standby();

@@ -1,18 +1,9 @@
-mod app; // ← src/app.rs を読み込む宣言（C++の #include に相当）
-mod clock; // BPM・tap・LFO
-mod gpu; // GPU の部品（BlendPass 2→1 / EffectPass 1→1）
-mod link; // Ableton Link（テンポ同期）
-mod midi; // MIDI 入力（midir）
-mod platform; // OS の見分け（OS ごとに出せる情報・使える機能の判定）
-mod player; //playerをインクルード
-mod project; // 保存・ファイル管理
-mod render; // GPU 合成
-mod screens; // 全画面出力のモニター一覧
-mod settings; // 環境設定（settings.json）の読み書き
-mod sysmon; // CPU・RAM・GPU・VRAM の負荷（出力の右に出す）
-mod types; //typesをインクルード
+// フォルダごとに読み込む（中身は各フォルダの mod.rs。C++の #include に相当）
+mod backend; // src/backend/  … 映像・データ（合成・再生・保存・設定・型）
+mod frontend; // src/frontend/ … 画面（操作画面・全画面出力のモニター）
+mod function; // src/function/ … 単体の機能（BPM・Link・MIDI・OS 判定・負荷）
 
-use app::GiockieTestApp;
+use frontend::app::{self, GiockieTestApp};
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {

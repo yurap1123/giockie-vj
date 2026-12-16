@@ -1,10 +1,17 @@
-//共有するものを書いていく（コードは src/types.rs）
+//共有するものを書いていく（コードは src/backend/types.rs）
 //
 // 書き方：項目名
 //     説明　　型（types.rs の名前）　保存○/×
 //
 // 保存○ … Project 以下（project.json に書き出す）
 // 保存× … 起動中だけ（app.rs の GiockieTestApp が持つ。types.rs の StandbySlot / UiSelection など）
+//
+// src のフォルダ分け（main.rs だけ直下。各フォルダの mod.rs で中のファイルを読み込む）
+//   src/frontend/ … 画面：app.rs（操作画面・全画面出力・負荷表示）/ screens.rs（モニター一覧）
+//   src/backend/  … 映像・データ：gpu.rs / render.rs / player.rs / project.rs / settings.rs / types.rs
+//   src/function/ … 単体の機能：clock.rs / link.rs / midi.rs / platform.rs / sysmon.rs
+//   コードの中では crate::backend::types のようにフォルダ名から書く
+//   ファイルを足す時：フォルダに置いて、そのフォルダの mod.rs に pub mod を1行足す
 
 ====================================================================
 1. グローバル（アプリ全体で共有）
@@ -23,7 +30,7 @@
     GiockieTestApp.play: PlayManager　　　　　　　 Active シーンのプレイヤー群
     GiockieTestApp.standby_play: Option<PlayManager> Standby で先読み済みのプレイヤー群（S 点灯中だけ Some）
     S 点灯のシーンに切り替えると standby_play が play に入れ替わる（古い方は Drop で止まる）
-    PlayManager（src/player.rs）
+    PlayManager（src/backend/player.rs）
         players: HashMap<(DeckSide, トラック番号), (AssetId, VideoPlayer)>
         sync_scene(scene, assets, workspace)　毎フレーム呼ぶ。トラックごとに active_slot() の素材と比べ、
         　　　　　　　　　　　　　　　　　　　 違えば再生し直す／流すものが無ければ止める
@@ -37,19 +44,19 @@ BPM
 負荷の表示（出力の右。保存×）
     GiockieTestApp.perf: PerfMeter　tick(時刻, cpu_usage, sysmon) を毎フレーム呼ぶ。0.5 秒ごとに text / tooltip を作り直す
       FPS = 0.5 秒に描いたフレーム数 ÷ 経過秒、遅延 = eframe の frame.info().cpu_usage（1フレームの処理時間）の平均
-    GiockieTestApp.sysmon: Option<SysMonitor>（src/sysmon.rs）　new() で wgpu の GPU の (vendor, device) を渡して始める
+    GiockieTestApp.sysmon: Option<SysMonitor>（src/function/sysmon.rs）　new() で wgpu の GPU の (vendor, device) を渡して始める
       別スレッドで 0.5 秒ごと（sysmon::INTERVAL）に測り、latest() -> Option<SysStats> で読む
       SysStats { cpu, ram_used, ram_total（sysinfo）, gpu, vram_used, vram_total, gpu_name（Windows だけ。他は None） }
       GPU：PDH「\GPU Engine(*)\Utilization Percentage」を、描画に使っている GPU（DXGI の LUID で見分ける）の
            エンジンごとに全プロセス分足し、一番大きいエンジンの値（タスクマネージャーと同じ見方）
       VRAM：PDH「\GPU Adapter Memory(*)\Dedicated Usage」／ DXGI の DedicatedVideoMemory
-OS の見分け（src/platform.rs）
+OS の見分け（src/function/platform.rs）
     Os::current() -> Os（Windows / MacOs / Linux / Other）。OS ごとに出せる情報・使える機能の判定はここに足す
       has_gpu_stats()：GPU 使用率・VRAM を出せるか（今は Windows だけ）
 BPMシークエンサーの状態
     tap 計測用時刻、現在の拍 0〜3（表示は [1]〜[4]）、拍の進み具合 0.0〜1.0。
     GiockieTestApp.beat: BeatClock { bpm, beat: u8, phase: f32, total_beats: f64, beat_changed: bool }　保存×
-    tap 計測は GiockieTestApp.clock: ClockEngine が持つ（src/clock.rs）
+    tap 計測は GiockieTestApp.clock: ClockEngine が持つ（src/function/clock.rs）
       tap() -> Option<f32>：3回目から BPM を返す（Some なら project.bpm に入れる）。押した瞬間に total_beats を四捨五入して拍の頭にそろえる
       estimate_beat_period(&[秒]) -> Option<f64>：1拍の秒数。いちばん短い間隔を仮の1拍にして各 tap が何拍目かを決め、
         「何拍目か」と時刻の最小二乗の傾きを1拍にする（一拍抜けは2拍として数える）
@@ -158,7 +165,7 @@ mod の設定値（mod パネルの Mod1, Mod2 … のタブ）
       Mix   ：モノクロ、輪郭抽出、グリッチ
       Param ：色ズレ（ズレ幅）、モザイク（マスの大きさ）、万華鏡（分割数）、画面分割（分割数）、集中線ぼかし（強さ）
     ノブ 0 のときはどれも原画のまま（cargo test で組み込み8種を確認している）
-GPU の部品（src/gpu.rs）
+GPU の部品（src/backend/gpu.rs）
     GpuTexture　GPU 上の絵1枚（入力・出力・途中結果）。upload_rgba で動画フレームを書き込む
     GpuTexture.clear(encoder, 色) で1色に塗る（Deck の透明の土台など）
     BlendPass 　　入力2 → 出力1。run(…, bottom, top, out, BlendMode, opacity, &Transform2D)
@@ -174,7 +181,7 @@ GPU の部品（src/gpu.rs）
                   run(…, input, out, mix, &params, time_sec)
                   MIX は BlendPass を使わず、エフェクトのシェーダーの中で原画と混ぜる（1パスで済む）
     フレームの最初に各パスの begin_frame() を呼ぶ。出力先は入力と別の絵にする
-GPU 合成（src/render.rs）
+GPU 合成（src/backend/render.rs）
     GiockieTestApp.renderer: Option<VjRenderer>　保存×（wgpu が使えなければ None で出力は空）
     VjRenderer::new(render_state, 幅, 高さ)　起動時に1回（GiockieTestApp::new(cc) の中）
     render_frame(&RenderInput { scene, master_effects, master_opacity, time_sec }, frames) -> RenderOutputs
@@ -195,11 +202,11 @@ GPU 合成（src/render.rs）
                   effect_presets: Vec<EffectPreset>,
                   midi_inputs: Vec<String>（使う MIDI デバイスのポート名。複数可）,
                   midi_bindings: Vec<MidiBinding> }　環境設定○（プロジェクトには入らない）
-    読み書きは src/settings.rs：settings::load()（起動時。無い・壊れていたら初期値）/ settings::save(&AppSettings)
+    読み書きは src/backend/settings.rs：settings::load()（起動時。無い・壊れていたら初期値）/ settings::save(&AppSettings)
       場所：AppData\Roaming\giocatories\giockie-vj\config\settings.json
       保存するとき：設定ウィンドウを閉じた時、MIDI の割り当てを足した・外した時、アプリ終了時（App::on_exit）
     link_enabled: bool（Ableton Link に参加するか）/ link_quantum: f64（初期値 4）も AppSettings に入っている
-Ableton Link（src/link.rs）
+Ableton Link（src/function/link.rs）
     ライブラリ：third_party/ableton-link-rs（crates.io の ableton-link-rs 0.1.2 を Windows で公式の Link とつながるよう直したコピー。GPL-3.0）
       直した所は third_party/ableton-link-rs/Cargo.toml の先頭に書いてある
     GiockieTestApp.link: LinkEngine　保存×
@@ -211,7 +218,7 @@ Ableton Link（src/link.rs）
       → status を読んで project.bpm を Link の BPM にする → ClockEngine::follow_link(bpm, beat, phase) で BeatClock を作る
       （Link オフのときは今まで通り ClockEngine::update）
     プロジェクトを開いた時は link_bpm = None にして、開いたプロジェクトの BPM を Link に送らない
-MIDI（src/midi.rs ＋ app.rs）
+MIDI（src/function/midi.rs ＋ app.rs）
     GiockieTestApp.midi: MidiEngine　保存×
       refresh(&入力デバイス名)　デバイス一覧を調べ直して開き直す（起動時と [再読み込み]）
       sync(&入力デバイス名)　　 チェックを付けた／外したデバイスだけ開く・閉じる（開けなかったものは次の refresh まで開き直さない）

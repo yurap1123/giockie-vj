@@ -15,7 +15,7 @@
 
 #![allow(dead_code)]
 
-use crate::types::{BlendMode, EffectKind, EffectParamDef, MAX_EFFECT_PARAMS, Transform2D};
+use crate::backend::types::{BlendMode, EffectKind, EffectParamDef, MAX_EFFECT_PARAMS, Transform2D};
 use eframe::egui_wgpu::wgpu;
 
 // 合成に使う絵の形式（ffmpeg から来る RGBA 8bit をそのまま入れる）
@@ -714,7 +714,7 @@ mod tests {
     // 組み込みプリセットをマスターエフェクトにしたもの8種：ノブ 0 なら原画のまま、ノブ 255 なら絵が変わる
     #[test]
     fn master_effects() {
-        use crate::types::{EffectPreset, MasterEffect};
+        use crate::backend::types::{EffectPreset, MasterEffect};
         let Some((device, queue)) = gpu() else {
             eprintln!("GPU が無いのでスキップ");
             return;
@@ -747,7 +747,7 @@ mod tests {
     // エフェクト本体：全部コンパイルできて、初期値・MIX 100% で絵が変わる（トラックエフェクトの使い方）
     #[test]
     fn effects_with_params() {
-        use crate::types::{EFFECT_DEFS, TrackEffect};
+        use crate::backend::types::{EFFECT_DEFS, TrackEffect};
         let Some((device, queue)) = gpu() else {
             eprintln!("GPU が無いのでスキップ");
             return;

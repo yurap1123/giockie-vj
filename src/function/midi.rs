@@ -5,7 +5,7 @@
 //
 // ※ Windows（WinMM）では、他のソフトが開いているデバイスは開けないことがある
 
-use crate::types::{MidiKind, MidiSource};
+use crate::backend::types::{MidiKind, MidiSource};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};

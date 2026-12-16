@@ -514,7 +514,7 @@ pub const EFFECT_DEFS: &[EffectDef] = &[
         kind: EffectKind::Monochrome,
         name: "モノクロ",
         params: &[param("contrast", "コントラスト", 0.5, 2.0, 1.3)],
-        wgsl: include_str!("../shaders/monochrome.wgsl"),
+        wgsl: include_str!("../../shaders/monochrome.wgsl"),
     },
     EffectDef {
         kind: EffectKind::Outline,
@@ -524,7 +524,7 @@ pub const EFFECT_DEFS: &[EffectDef] = &[
             param("strength", "線の強さ", 1.0, 10.0, 4.0),
             param("background", "背景の黒さ", 0.0, 1.0, 1.0),
         ],
-        wgsl: include_str!("../shaders/outline.wgsl"),
+        wgsl: include_str!("../../shaders/outline.wgsl"),
     },
     EffectDef {
         kind: EffectKind::RgbShift,
@@ -533,13 +533,13 @@ pub const EFFECT_DEFS: &[EffectDef] = &[
             param("amount", "ズレ幅", 0.0, 0.05, 0.03),
             param("angle", "向き(度)", 0.0, 360.0, 0.0),
         ],
-        wgsl: include_str!("../shaders/rgb_shift.wgsl"),
+        wgsl: include_str!("../../shaders/rgb_shift.wgsl"),
     },
     EffectDef {
         kind: EffectKind::Pixelate,
         name: "モザイク",
         params: &[param("cell", "マスの大きさ(px)", 1.0, 64.0, 16.0)],
-        wgsl: include_str!("../shaders/pixelate.wgsl"),
+        wgsl: include_str!("../../shaders/pixelate.wgsl"),
     },
     EffectDef {
         kind: EffectKind::Kaleidoscope,
@@ -549,13 +549,13 @@ pub const EFFECT_DEFS: &[EffectDef] = &[
             param_int("segments", "分割数", 1.0, 12.0, 6.0),
             param("rotation", "回転(度)", 0.0, 360.0, 0.0),
         ],
-        wgsl: include_str!("../shaders/kaleidoscope.wgsl"),
+        wgsl: include_str!("../../shaders/kaleidoscope.wgsl"),
     },
     EffectDef {
         kind: EffectKind::TileGrid,
         name: "画面分割",
         params: &[param_int("divisions", "分割数", 1.0, 4.0, 2.0)],
-        wgsl: include_str!("../shaders/tile_grid.wgsl"),
+        wgsl: include_str!("../../shaders/tile_grid.wgsl"),
     },
     EffectDef {
         kind: EffectKind::Glitch,
@@ -566,7 +566,7 @@ pub const EFFECT_DEFS: &[EffectDef] = &[
             param("scanline", "走査線", 0.0, 1.0, 0.5),
             param("speed", "切り替え速さ(回/秒)", 1.0, 30.0, 10.0),
         ],
-        wgsl: include_str!("../shaders/glitch.wgsl"),
+        wgsl: include_str!("../../shaders/glitch.wgsl"),
     },
     EffectDef {
         kind: EffectKind::RadialBlur,
@@ -576,7 +576,7 @@ pub const EFFECT_DEFS: &[EffectDef] = &[
             param("center_x", "中心X", 0.0, 1.0, 0.5),
             param("center_y", "中心Y", 0.0, 1.0, 0.5),
         ],
-        wgsl: include_str!("../shaders/radial_blur.wgsl"),
+        wgsl: include_str!("../../shaders/radial_blur.wgsl"),
     },
 ];
 

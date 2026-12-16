@@ -7,7 +7,7 @@
 
 #![allow(dead_code)]
 
-use crate::types::{AssetData, AssetId, AssetKind, Project};
+use crate::backend::types::{AssetData, AssetId, AssetKind, Project};
 use directories::ProjectDirs;
 use ffmpeg_sidecar::command::FfmpegCommand;
 use std::fs;
@@ -169,7 +169,7 @@ pub struct ImportResult {
     pub job: u64, // start_import に渡した番号（「Converting」の仮の四角と結びつける）
     pub src: PathBuf,
     // 成功：(素材, サムネ用の最初の1フレーム, 警告)
-    pub result: Result<(AssetData, Option<crate::types::VideoFrame>, Option<String>), String>,
+    pub result: Result<(AssetData, Option<crate::backend::types::VideoFrame>, Option<String>), String>,
 }
 
 // D&D されたファイルを別スレッドで取り込む（HAP 変換中も UI が止まらない）
@@ -177,8 +177,8 @@ pub struct ImportResult {
 pub fn start_import(job: u64, src: PathBuf, workspace: PathBuf, tx: std::sync::mpsc::Sender<ImportResult>) {
     std::thread::spawn(move || {
         let result = import_to_hap_detailed(&src, &workspace).map(|imp| {
-            let thumb = crate::player::asset_media_path(&imp.asset, &workspace)
-                .and_then(|media| crate::player::extract_thumbnail(&media));
+            let thumb = crate::backend::player::asset_media_path(&imp.asset, &workspace)
+                .and_then(|media| crate::backend::player::extract_thumbnail(&media));
             (imp.asset, thumb, imp.warning)
         });
         let _ = tx.send(ImportResult { job, src, result });

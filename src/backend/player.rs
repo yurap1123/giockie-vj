@@ -1,7 +1,7 @@
 use ffmpeg_sidecar::command::FfmpegCommand;
 use ffmpeg_sidecar::event::FfmpegEvent;
 //ffmpegのインクルード
-use crate::types::VideoFrame;
+use crate::backend::types::VideoFrame;
 use std::path::Path;
 use std::sync::{
     Arc,
@@ -186,7 +186,7 @@ pub fn extract_thumbnail(path: &Path) -> Option<VideoFrame> {
 // 複数トラック再生（担当：映像・GPU チーム。今は空の関数だけ）
 // ============================================================
 
-use crate::types::{AssetData, AssetId, AssetKind, DeckSide, SceneData, SceneId, TRACKS_PER_DECK};
+use crate::backend::types::{AssetData, AssetId, AssetKind, DeckSide, SceneData, SceneId, TRACKS_PER_DECK};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -265,7 +265,7 @@ impl PlayManager {
         self.players = old
             .into_iter()
             .map(|((s, t), v)| {
-                let t = if s == side { crate::types::moved_index(t, from, to) } else { t };
+                let t = if s == side { crate::backend::types::moved_index(t, from, to) } else { t };
                 ((s, t), v)
             })
             .collect();

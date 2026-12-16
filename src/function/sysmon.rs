@@ -7,7 +7,7 @@
 //     GPU  … PDH の「GPU Engine」：エンジン（3D・コピー・動画デコードなど）ごとに全プロセスを足し、一番忙しいエンジンの値
 //     VRAM … PDH の「GPU Adapter Memory」の専用メモリ使用量 ／ DXGI の専用ビデオメモリ
 
-use crate::platform::Os;
+use crate::function::platform::Os;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};

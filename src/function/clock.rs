@@ -6,7 +6,7 @@
 
 #![allow(dead_code)]
 
-use crate::types::{LfoRate, LfoSettings, LfoSource, ModData, ModKind, Waveform};
+use crate::backend::types::{LfoRate, LfoSettings, LfoSource, ModData, ModKind, Waveform};
 use std::time::Instant;
 
 // 1フレームぶんの拍の状態（UI と LFO が読む）

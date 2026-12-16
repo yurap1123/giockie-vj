@@ -1,7 +1,7 @@
 // 環境設定（AppSettings）の settings.json の読み書き
 //   場所：AppData\Roaming\giocatories\giockie-vj\config\settings.json（PCごと。プロジェクトには入らない）
 
-use crate::types::AppSettings;
+use crate::backend::types::AppSettings;
 use directories::ProjectDirs;
 use std::path::PathBuf;
 
