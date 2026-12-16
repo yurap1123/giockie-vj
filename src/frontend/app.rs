@@ -35,6 +35,7 @@ const CARD_PAD: f32 = 3.0; // カードの内側の余白
 const COL_HEADER_H: f32 = 22.0; // ブロック番号 1 2 3 … の行
 const DECK_GAP: f32 = 4.0;
 const C_HOLD_SECS: f64 = 0.5; // C ボタンの長押し時間
+const FULLSCREEN_BORDER_PX: f32 = 8.0; // 全画面出力の白い枠線の太さ（モニターの実ピクセル）
 
 // Deck の配色
 const C_DECK_BG: egui::Color32 = egui::Color32::from_rgb(12, 12, 16);
@@ -85,8 +86,6 @@ pub struct GiockieTestApp {
     pub main_hwnd: isize, // 操作画面（メインウィンドウ）の HWND。モニター一覧で「今の操作画面」を見分ける
     pub fullscreen_out: Option<usize>, // 全画面出力しているモニターの番号（None = 出していない）
     pub fullscreen_border: bool, // 出力の外周に白い枠線を出す（プロジェクターの位置合わせ用）
-    pub fullscreen_shared: std::sync::Arc<std::sync::Mutex<FullscreenShared>>, // 出力ウィンドウに渡す値（別に描くので共有する）
-    pub fullscreen_close: std::sync::Arc<std::sync::atomic::AtomicBool>, // 出力ウィンドウで Esc が押された
     // ---- 負荷の表示（出力の右） ----
     pub sysmon: Option<crate::function::sysmon::SysMonitor>, // CPU・RAM・GPU・VRAM（別スレッドで 0.5 秒ごと）
     pub perf: PerfMeter,                           // FPS・遅延（描画側で数える）
@@ -124,14 +123,6 @@ pub struct PendingImport {
 pub enum FxPick {
     Add,            // [+]：選択中のトラックの一番右に足す
     Replace(usize), // タブのエフェクト名ボタン：その番号のエフェクトを替える
-}
-
-// 全画面出力のウィンドウに毎フレーム渡す値
-#[derive(Clone, Copy, Default)]
-pub struct FullscreenShared {
-    pub tex: Option<egui::TextureId>, // マスター出力
-    pub aspect: f32,                  // 出力解像度の横÷縦
-    pub border: bool,                 // 外周に白い枠線
 }
 
 // 出力の右の「FPS: 遅延: CPU: RAM: GPU: VRAM:」。0.5 秒ごとに数え直して文字を作り直す
@@ -254,8 +245,6 @@ impl Default for GiockieTestApp {
             main_hwnd: 0,
             fullscreen_out: None,
             fullscreen_border: false,
-            fullscreen_shared: Default::default(),
-            fullscreen_close: Default::default(),
             fx_master: false,
             track_fx_tab: 0,
             fx_picker: None,
@@ -3241,25 +3230,17 @@ impl GiockieTestApp {
 
     // 全画面出力：選んだモニターに枠なし全画面（タスクバーも隠れる）でマスター出力を出す。Esc で解除
     //   with_monitor は「作る時」にしか効かないので、モニターごとに別の ViewportId にする（選び直したら作り直し）
-    //   ※deferred（独立して描く）を使う。immediate（親のフレームの途中で描く）は egui-wgpu 0.37 で
-    //     「Failed to create staging buffer for index data」で落ちることがあった
+    //   ※immediate（操作画面のフレームの中で一緒に描く）を使う。deferred（ウィンドウごとに別々に描く）だと
+    //     フォーカスのあるウィンドウばかり描き直されて、もう片方が止まった（どちらも同じスレッドで描くため）
+    //     → 出力をクリックすると操作画面の再生が止まり、操作画面に戻すと出力が止まったままになる
     fn fullscreen_output(&mut self, ctx: &egui::Context) {
         let Some(index) = self.fullscreen_out else { return };
-        let shared = FullscreenShared {
-            tex: self.outputs.main,
-            aspect: self.settings.output_width as f32 / self.settings.output_height.max(1) as f32,
-            border: self.fullscreen_border,
-        };
-        *self.fullscreen_shared.lock().unwrap() = shared;
-        if self.fullscreen_close.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            self.fullscreen_out = None; // 次のフレームから show しない → ウィンドウが閉じる
-            return;
-        }
-        let shared = self.fullscreen_shared.clone();
-        let close = self.fullscreen_close.clone();
+        let tex = self.outputs.main; // このフレームで合成したマスター出力
+        let aspect = self.settings.output_width as f32 / self.settings.output_height.max(1) as f32;
+        let border = self.fullscreen_border;
         // ※WindowLevel::AlwaysOnTop は付けない。全画面と一緒に付けると wgpu（Vulkan）の描画で落ちた
         //   （egui-wgpu「Failed to create staging buffer for index data」）
-        ctx.show_viewport_deferred(
+        let close = ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of(("fullscreen_out", index)),
             egui::ViewportBuilder::default()
                 .with_title("giockie 出力")
@@ -3268,9 +3249,8 @@ impl GiockieTestApp {
                 // そのせいで Windows が上端に1行だけ枠を残す。モニターは with_monitor のほうが優先される）
                 .with_fullscreen(true)
                 .with_monitor(index),
-            move |ui, _| {
+            |ui, _| {
                 let ctx = ui.ctx().clone();
-                let FullscreenShared { tex, aspect, border } = *shared.lock().unwrap();
                 let screen = ctx.content_rect();
                 let painter = ctx.layer_painter(egui::LayerId::background());
                 painter.rect_filled(screen, 0.0, egui::Color32::BLACK);
@@ -3287,22 +3267,23 @@ impl GiockieTestApp {
                     painter.image(tex, rect, uv, egui::Color32::WHITE);
                 }
                 if border {
-                    // モニターの一番外側の1列を白に（内側に向けて描く）
+                    // モニターの外周を白に（内側に向けて描く）。太さはモニターの実ピクセルで決める（表示スケールに左右されない）
+                    let width = FULLSCREEN_BORDER_PX / ctx.pixels_per_point();
                     painter.rect_stroke(
                         screen,
                         0.0,
-                        egui::Stroke::new(2.0, egui::Color32::WHITE),
+                        egui::Stroke::new(width, egui::Color32::WHITE),
                         egui::StrokeKind::Inside,
                     );
                 }
                 ctx.set_cursor_icon(egui::CursorIcon::None); // マウスカーソルを映さない
-                if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
-                    close.store(true, std::sync::atomic::Ordering::Relaxed);
-                    ctx.request_repaint_of(egui::ViewportId::ROOT); // 操作画面側に気づかせて閉じてもらう
-                }
-                ctx.request_repaint(); // 映像なので毎フレーム描き直す
+                // Esc（出力画面にフォーカスがある時）か、Alt+F4 などで閉じようとした → 解除
+                ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested())
             },
         );
+        if close {
+            self.fullscreen_out = None; // 次のフレームから show しない → ウィンドウが閉じる
+        }
     }
 
     // 映像の毎フレーム処理：再生するトラックを合わせる → 最新フレームを回収 → GPU で合成（render.rs）

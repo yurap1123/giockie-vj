@@ -257,15 +257,18 @@ MIDI（src/function/midi.rs ＋ app.rs）
 全画面出力（設定 > 環境設定。保存×）
     GiockieTestApp.fullscreen_out: Option<usize>　出しているモニターの番号（None = オフ）。Esc で None に戻る
     GiockieTestApp.fullscreen_border: bool　外周に白い枠線（プロジェクターの位置合わせ用）
+      太さは FULLSCREEN_BORDER_PX = 8（モニターの実ピクセル。表示スケールで割って egui の太さにする）
     GiockieTestApp.main_hwnd: isize　操作画面の HWND（起動時に取る）。「[⚠ 現在の操作画面]」の見分けに使う
     screens.rs：list(main_hwnd) -> Vec<Screen { index, width, height, primary, current }>（Windows の EnumDisplayMonitors）
       並び順は winit の available_monitors() と同じなので、index をそのまま ViewportBuilder::with_monitor に渡す
-    fullscreen_output()：show_viewport_deferred で別ウィンドウを出す。値は FullscreenShared（Arc<Mutex>）で渡し、
-      Esc は fullscreen_close（AtomicBool）で操作画面側に知らせる
+    fullscreen_output()：show_viewport_immediate で別ウィンドウを出す（操作画面のフレームの中で、合成した直後に一緒に描く）
+      Esc・閉じる操作はコールバックの戻り値で受け取り、fullscreen_out を None にする
       ・with_monitor は作る時しか効かないので、ViewportId はモニターごとに別（選び直すと作り直し）
       ・with_fullscreen(true) も付ける（付けないと egui-winit が影を付け、Windows が上端に1行の枠を残す）
       ・WindowLevel::AlwaysOnTop は付けない（全画面と一緒だと egui-wgpu が「Failed to create staging buffer」で落ちた）
-      ・immediate ではなく deferred（immediate でも同じエラーで落ちることがあった）
+      ・deferred は使わない。eframe はどのウィンドウも同じスレッドで描くので、ウィンドウごとに描き直しを頼む deferred だと
+        フォーカスのあるウィンドウばかり描かれて、もう片方が止まった（出力をクリック → 操作画面の再生が止まる。
+        操作画面に戻す → 出力が止まったまま）。immediate なら毎フレーム両方描かれる（2画面とも 60fps を確認）
 UIの「今どこを選択中か」
     GiockieTestApp.ui_sel: UiSelection　保存×
     UiSelection {
