@@ -912,11 +912,13 @@ dependencies = [
  "midir",
  "pollster",
  "prodjlink-rs",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
  "spout2-rs",
  "tokio",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

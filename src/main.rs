@@ -6,6 +6,7 @@ mod midi; // MIDI 入力（midir）
 mod player; //playerをインクルード
 mod project; // 保存・ファイル管理
 mod render; // GPU 合成
+mod screens; // 全画面出力のモニター一覧
 mod settings; // 環境設定（settings.json）の読み書き
 mod types; //typesをインクルード
 
