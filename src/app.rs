@@ -91,8 +91,13 @@ pub struct GiockieTestApp {
     // ---- 負荷の表示（出力の右） ----
     pub sysmon: Option<crate::sysmon::SysMonitor>, // CPU・RAM・GPU・VRAM（別スレッドで 0.5 秒ごと）
     pub perf: PerfMeter,                           // FPS・遅延（描画側で数える）
+    // ---- Efect パネル ----
+    pub fx_master: bool,       // true = マスターエフェクトを出す（[M]）、false = 選択中のトラックのエフェクト
+    pub track_fx_tab: usize,   // トラックエフェクトのどのタブを開いているか
+    pub fx_picker: Option<FxPick>, // エフェクト選択のオーバーレイ（開いている間 Some）
+    pub fx_picker_filter: String,  // オーバーレイの絞り込み文字
     // ---- mod ----
-    pub mod_tab: usize,       // mod パネルで開いているタブ（Mod1 = 0）
+    pub mod_tab: usize,      // mod パネルで開いているタブ（Mod1 = 0）
     pub listen: Option<usize>, // Listen 中の Mod の番号（None = Listen していない）
     pub mod_spots: Vec<(egui::Rect, ModTarget)>, // このフレームで描いた「アサインできる場所」
     pub listen_button: Option<egui::Rect>, // Listen ボタンの場所（Listen 中も押せるように）
@@ -113,6 +118,13 @@ pub struct PendingImport {
     pub job: u64,
     pub name: String,
     pub kind: AssetKind,
+}
+
+// エフェクト選択のオーバーレイで選んだら何をするか
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FxPick {
+    Add,            // [+]：選択中のトラックの一番右に足す
+    Replace(usize), // タブのエフェクト名ボタン：その番号のエフェクトを替える
 }
 
 // 全画面出力のウィンドウに毎フレーム渡す値
@@ -246,6 +258,10 @@ impl Default for GiockieTestApp {
             fullscreen_border: false,
             fullscreen_shared: Default::default(),
             fullscreen_close: Default::default(),
+            fx_master: false,
+            track_fx_tab: 0,
+            fx_picker: None,
+            fx_picker_filter: String::new(),
             sysmon: None, // new() で GPU が分かってから始める
             perf: PerfMeter::default(),
             mod_tab: 0,
@@ -931,22 +947,269 @@ impl GiockieTestApp {
         });
     }
 
-    // Efect：第1段階はマスターエフェクト（ワンノブ）を並べる
+    // Efect：選択中のトラックのエフェクト（タブ）と、[M] で切り替えるマスターエフェクト（ワンノブの一覧）
     fn effect_panel(&mut self, ui: &mut egui::Ui) {
         ui.vertical(|ui| {
             ui.set_width(260.0);
             ui.horizontal(|ui| {
-                ui.strong("Efect（Master）");
-                // 設定ウィンドウのマスターエフェクトのタブへ飛ぶ
+                let sel = &self.ui_sel;
+                let side = if sel.selected_deck == DeckSide::A { "A" } else { "B" };
+                let title = if self.fx_master {
+                    "Efect（Master）".to_owned()
+                } else {
+                    format!("Efect（{side}-{}）", sel.selected_track + 1)
+                };
+                ui.strong(title);
+                // [M]：マスターエフェクトと選択中のトラックのエフェクトを切り替える
+                let (fill, fg) = if self.fx_master {
+                    (C_ACTIVE, egui::Color32::BLACK)
+                } else {
+                    (C_BTN, egui::Color32::from_gray(200))
+                };
+                let m = egui::Button::new(egui::RichText::new("M").size(12.0).color(fg).strong())
+                    .fill(fill)
+                    .corner_radius(4.0);
                 if ui
-                    .small_button("編集")
-                    .on_hover_text("設定のマスターエフェクトのタブを開く")
+                    .add_sized([22.0, 20.0], m)
+                    .on_hover_text("マスターエフェクトを出す（もう一度押すと選択中のトラックに戻る）")
                     .clicked()
+                {
+                    self.fx_master = !self.fx_master;
+                }
+                if self.fx_master
+                    && ui
+                        .small_button("編集")
+                        .on_hover_text("設定のマスターエフェクトのタブを開く")
+                        .clicked()
                 {
                     self.settings_open = true;
                     self.settings_tab = SettingsTab::MasterEffects;
                 }
             });
+            if self.fx_master {
+                self.master_effect_list(ui);
+            } else {
+                self.track_effect_panel(ui);
+            }
+        });
+    }
+
+    // 選択中のトラックのエフェクト
+    //   タブ（左から順にかかる）＋[+]。タブの中身：エフェクト選択ボタン・MIX・×、その下にパラメーターの横フェーダー（ここだけスクロール）
+    fn track_effect_panel(&mut self, ui: &mut egui::Ui) {
+        let idx = self.active_index();
+        let (side, t) = (self.ui_sel.selected_deck, self.ui_sel.selected_track as usize);
+        let Some(track) = self.project.scenes[idx].deck(side).tracks.get(t) else { return };
+        let locked = track.locked;
+        let names: Vec<&'static str> = track.effects.iter().map(|e| e.kind.def().name).collect();
+
+        // ---- タブ：エフェクト名 → … ＋ [+] ----
+        ui.horizontal(|ui| {
+            let add_w = 22.0;
+            egui::ScrollArea::horizontal()
+                .id_salt("track_fx_tabs")
+                .max_width(ui.available_width() - add_w)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for (i, name) in names.iter().enumerate() {
+                            if i > 0 {
+                                ui.label(egui::RichText::new(" → ").size(10.0).weak()); // 左から右へ順にかかる
+                            }
+                            let on = self.track_fx_tab == i;
+                            let (fill, fg) = if on {
+                                (egui::Color32::from_rgb(0, 92, 128), egui::Color32::WHITE)
+                            } else {
+                                (C_BTN, egui::Color32::from_gray(170))
+                            };
+                            let tab = egui::Button::new(egui::RichText::new(*name).size(12.0).color(fg))
+                                .fill(fill)
+                                .corner_radius(0.0)
+                                .stroke(egui::Stroke::new(1.0, C_CARD_LINE));
+                            if ui.add(tab).on_hover_text("左のタブから順にかかる").clicked() {
+                                self.track_fx_tab = i;
+                            }
+                        }
+                    });
+                });
+            let add = ui.add_enabled(!locked, egui::Button::new("+").small());
+            if add.on_hover_text("エフェクトを足す（一番右に入る）").clicked() {
+                self.open_fx_picker(FxPick::Add);
+            }
+        });
+
+        if names.is_empty() {
+            ui.weak(if locked { "（ロック中）" } else { "（エフェクトなし。+ で足す）" });
+            return;
+        }
+        self.track_fx_tab = self.track_fx_tab.min(names.len() - 1);
+        let slot = self.track_fx_tab;
+        let target = |knob: usize| ModTarget::TrackEffect {
+            deck: side,
+            track: t as u8,
+            slot: slot as u8,
+            knob: knob as u8,
+        };
+
+        let mut remove = false;
+        let mut pick = false;
+        ui.add_enabled_ui(!locked, |ui| {
+            let fx = &mut self.project.scenes[idx].deck_mut(side).tracks[t].effects[slot];
+            let def = fx.kind.def();
+            ui.spacing_mut().slider_width = 120.0;
+
+            // ---- エフェクト選択・MIX・× ----
+            ui.horizontal(|ui| {
+                if ui
+                    .add_sized([96.0, 20.0], egui::Button::new(format!("{} ▼", def.name)).truncate())
+                    .on_hover_text("エフェクトを選び直す（パラメーターは初期値に戻る。MIX はそのまま）")
+                    .clicked()
+                {
+                    pick = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").on_hover_text("このエフェクトを外す").clicked() {
+                        remove = true;
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.add_sized([70.0, 18.0], egui::Label::new("Mix"));
+                let n = fx.params.len();
+                let r = ui.add(
+                    egui::Slider::new(&mut fx.mix, 0..=255)
+                        .custom_formatter(|v, _| format!("{:.0}%", v / 255.0 * 100.0))
+                        .custom_parser(|s| s.trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0 * 255.0)),
+                );
+                add_mod_spot(&mut self.mod_spots, ui, r.rect, target(n));
+                add_mod_spot(&mut self.midi_spots, ui, r.rect, MidiTarget::Value(target(n)));
+            });
+
+            // ---- パラメーターの横フェーダー（ここだけ縦にスクロール。パラメーターが多いエフェクトに備えて） ----
+            egui::ScrollArea::vertical()
+                .id_salt(("track_fx_params", side, t, slot))
+                .max_height(TOP_HEIGHT - 112.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (k, (p, raw)) in def.params.iter().zip(fx.params.iter_mut()).enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([70.0, 18.0], egui::Label::new(p.label).truncate())
+                                .on_hover_text(p.label);
+                            let mut v = p.from_u8(*raw);
+                            // 値は 0〜255 で保存しているので細かい端数が出る → 範囲に合わせた桁数で見せる
+                            let decimals = if p.integer {
+                                0
+                            } else if p.max - p.min <= 0.1 {
+                                3
+                            } else if p.max - p.min <= 10.0 {
+                                2
+                            } else {
+                                1
+                            };
+                            let mut slider = egui::Slider::new(&mut v, p.min..=p.max).fixed_decimals(decimals);
+                            if p.integer {
+                                slider = slider.integer();
+                            }
+                            let r = ui.add(slider);
+                            if r.changed() {
+                                *raw = p.to_u8(v);
+                            }
+                            add_mod_spot(&mut self.mod_spots, ui, r.rect, target(k));
+                            add_mod_spot(&mut self.midi_spots, ui, r.rect, MidiTarget::Value(target(k)));
+                        });
+                    }
+                });
+        });
+        if pick {
+            self.open_fx_picker(FxPick::Replace(slot));
+        }
+        if remove {
+            self.project.remove_track_effect(idx, side, t, slot);
+            self.track_fx_tab = slot.saturating_sub(1);
+        }
+    }
+
+    fn open_fx_picker(&mut self, pick: FxPick) {
+        self.fx_picker = Some(pick);
+        self.fx_picker_filter.clear();
+    }
+
+    // エフェクト選択のオーバーレイ（エフェクトが増えても選べるよう、絞り込み＋並べて表示）
+    fn effect_picker(&mut self, ctx: &egui::Context) {
+        let Some(pick) = self.fx_picker else { return };
+        let mut chosen = None;
+        let mut cancel = false;
+        let filter = &mut self.fx_picker_filter;
+        let modal = egui::Modal::new(egui::Id::new("fx_picker")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.horizontal(|ui| {
+                ui.heading(if pick == FxPick::Add { "エフェクトを足す" } else { "エフェクトを選び直す" });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("やめる").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            let search = ui.add(egui::TextEdit::singleline(filter).hint_text("名前で絞り込み").desired_width(f32::INFINITY));
+            if ui.memory(|m| m.focused().is_none()) {
+                search.request_focus(); // 開いたらすぐ文字を打てる
+            }
+            ui.add_space(6.0);
+            let hits: Vec<&EffectDef> = EFFECT_DEFS
+                .iter()
+                .filter(|d| filter.is_empty() || d.name.contains(filter.as_str()))
+                .collect();
+            if hits.is_empty() {
+                ui.weak("見つかりません");
+            }
+            // 中身の高さまでは縮めない（縮むと2段目から切れて見える）。多くなったら 360 でスクロール
+            let rows = hits.len().div_ceil(3) as f32;
+            egui::ScrollArea::vertical()
+                .max_height(360.0)
+                .min_scrolled_height((rows * 52.0).min(360.0))
+                .show(ui, |ui| {
+                egui::Grid::new("fx_picker_grid").spacing([8.0, 8.0]).show(ui, |ui| {
+                    for (i, d) in hits.iter().enumerate() {
+                        let params: Vec<&str> = d.params.iter().map(|p| p.label).collect();
+                        let text = egui::RichText::new(d.name).size(14.0).strong();
+                        if ui
+                            .add_sized([136.0, 44.0], egui::Button::new(text))
+                            .on_hover_text(format!("パラメーター：{}", params.join(" / ")))
+                            .clicked()
+                        {
+                            chosen = Some(d.kind);
+                        }
+                        if i % 3 == 2 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            });
+            // Enter で一番上を選ぶ
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && hits.len() == 1 {
+                chosen = Some(hits[0].kind);
+            }
+        });
+        if cancel || modal.should_close() {
+            self.fx_picker = None;
+        }
+        let Some(kind) = chosen else { return };
+        self.fx_picker = None;
+        let idx = self.active_index();
+        let (side, t) = (self.ui_sel.selected_deck, self.ui_sel.selected_track as usize);
+        match pick {
+            FxPick::Add => {
+                let effects = &mut self.project.scenes[idx].deck_mut(side).tracks[t].effects;
+                effects.push(TrackEffect::new(kind));
+                self.track_fx_tab = effects.len() - 1;
+            }
+            FxPick::Replace(slot) => self.project.replace_track_effect(idx, side, t, slot, kind),
+        }
+    }
+
+    // マスターエフェクト（ワンノブ）の一覧
+    fn master_effect_list(&mut self, ui: &mut egui::Ui) {
+        {
             egui::ScrollArea::vertical()
                 .id_salt("effects")
                 .max_height(TOP_HEIGHT - 30.0)
@@ -981,7 +1244,7 @@ impl GiockieTestApp {
                         });
                     }
                 });
-        });
+        }
     }
 
     // mod：Mod1, Mod2 … をタブで切り替え。1つの Mod = 種類（LFO / マニュアル）＋ Listen ＋ アサイン先の一覧
@@ -3172,6 +3435,7 @@ impl eframe::App for GiockieTestApp {
         // 全部描いた後（アサインできる場所が出そろってから）
         self.listen_overlay(&ctx);
         self.midi_overlay(&ctx);
+        self.effect_picker(&ctx);
     }
 
     fn on_exit(&mut self) {

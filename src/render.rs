@@ -6,6 +6,7 @@
 //   ① 届いた動画フレームをトラックごとの GPU テクスチャに書き込む（届かなければ前の絵のまま）
 //   ② Deck ごとに、透明の土台へ トラック8 → … → トラック1 の順で BlendPass で重ねる
 //      （置き方 Transform2D・BlendMode・Opacity はトラック／ブロックの値。動画の無いトラックは飛ばす）
+//      重ねる前に、トラックエフェクトを左のタブから順に動画の絵へかける（MIX 0 は飛ばす）
 //   ③ A・B を黒の上に置いて A出力・B出力にする
 //   ④ A と B を CrossfadePass で混ぜる → マスターエフェクト（オフ・MIX 0 のものは飛ばす）
 //      → 黒の上にマスターOpacity で重ねる → Main
@@ -40,6 +41,7 @@ pub struct RenderInput<'a> {
 struct TrackTex {
     asset: AssetId, // どの素材の絵か（素材が替わったら古い絵は使わない）
     tex: GpuTexture,
+    fx_work: Option<[GpuTexture; 2]>, // トラックエフェクト用（動画と同じ大きさ。初めてエフェクトをかけた時に作る）
 }
 
 // Deck 1つ分の合成用テクスチャ
@@ -177,7 +179,7 @@ impl VjRenderer {
             let tt = self
                 .tracks
                 .entry((side, t))
-                .or_insert_with(|| TrackTex { asset, tex: GpuTexture::new(&device, w, h, &label) });
+                .or_insert_with(|| TrackTex { asset, tex: GpuTexture::new(&device, w, h, &label), fx_work: None });
             tt.asset = asset;
             tt.tex.ensure_size(&device, w, h, &label);
             tt.tex.upload_rgba(&queue, &frame.rgba);
@@ -206,9 +208,39 @@ impl VjRenderer {
                     continue;
                 }
                 let Some(slot) = track.active_slot() else { continue };
-                let Some(tt) = self.tracks.get(&(side, t)) else { continue }; // まだ1枚も届いていない
+                let Some(tt) = self.tracks.get_mut(&(side, t)) else { continue }; // まだ1枚も届いていない
+
+                // トラックエフェクト：左のタブから順に、動画の絵（置き方を変える前）にかける。MIX 0 は飛ばす
+                let chain: Vec<(EffectKind, f32, Vec<f32>)> = track
+                    .effects
+                    .iter()
+                    .map(|e| {
+                        let (mix, params) = e.resolve();
+                        (e.kind, mix, params)
+                    })
+                    .filter(|(_, mix, _)| *mix > 0.0)
+                    .collect();
+                if !chain.is_empty() {
+                    let (w, h) = (tt.tex.width, tt.tex.height);
+                    let work = tt.fx_work.get_or_insert_with(|| {
+                        [0, 1].map(|j| GpuTexture::new(&device, w, h, &format!("track_fx_{side:?}_{t}_{j}")))
+                    });
+                    for (j, wk) in work.iter_mut().enumerate() {
+                        wk.ensure_size(&device, w, h, &format!("track_fx_{side:?}_{t}_{j}"));
+                    }
+                }
+                let tt = &*tt;
+                let mut src = &tt.tex;
+                if let Some(work) = tt.fx_work.as_ref().filter(|_| !chain.is_empty()) {
+                    for (k, (kind, mix, params)) in chain.iter().enumerate() {
+                        let fx = self.effects.entry(*kind).or_insert_with(|| EffectPass::for_effect(&device, *kind));
+                        fx.run(&device, &queue, &mut enc, src, &work[k % 2], *mix, params, input.time_sec);
+                        src = &work[k % 2];
+                    }
+                }
+
                 let tf = &track.slots[slot].transform;
-                self.blend.run(&device, &queue, &mut enc, &d.work[cur], &tt.tex, &d.work[1 - cur], track.blend_mode, track.opacity, tf);
+                self.blend.run(&device, &queue, &mut enc, &d.work[cur], src, &d.work[1 - cur], track.blend_mode, track.opacity, tf);
                 cur = 1 - cur;
             }
             result[di] = cur;

@@ -99,7 +99,7 @@ mod の設定値（mod パネルの Mod1, Mod2 … のタブ）
         MasterOpacity　　　　　　　　　　　　　マスターの Opacity
         TrackBlock { deck, track }　　　　　　 再生ブロックの切り替え
         MasterEffect { slot }　　　　　　　　　マスターエフェクトのノブ
-        TrackEffect { deck, track, slot, knob }トラックエフェクトのパラメーター（第2段階）
+        TrackEffect { deck, track, slot, knob }トラックエフェクトのパラメーター（knob = params.len() なら MIX）
         　　　　　　　　　　　　　　　　　　　 knob = パラメーターの番号。params.len() と同じ番号なら MIX
         LfoHz(ModId)　　　　　　　　　　　　　 別の LFO の Hz の値
         ※トラック系は Active シーンのトラックを指す。追加予定のものはここに足す
@@ -323,11 +323,18 @@ Mute（M）
     非表示。　mute: bool　保存○
 Solo（S）
     これだけ表示。　solo: bool　保存○
-トラック個別エフェクト（第2段階）
-    複数パラメーター。第1段階は空。　effects: Vec<TrackEffect>　保存○
+トラック個別エフェクト
+    複数パラメーター。並び順 = かかる順（Efect パネルのタブの左から）。　effects: Vec<TrackEffect>　保存○
     TrackEffect { kind: EffectKind, params: Vec<u8>（0〜255 → 各パラメーターの min〜max）, mix: u8（0〜255） }
     エフェクト本体（EFFECT_DEFS）をそのまま使う。TrackEffect::new(kind) で初期値・MIX 100% になる
     TrackEffect::resolve() -> (MIX, パラメーター)  … GPU に渡す値を作る
+    knob(n) / knob_mut(n)：ノブ番号で値を読む・書く（n = params.len() なら MIX。ModTarget::TrackEffect の knob と同じ）
+    Project::remove_track_effect(シーン, deck, track, slot)：消す。そこへの Mod のアサインは外し、後ろの slot 番号を詰める
+    Project::replace_track_effect(…, kind)：種類を替える（MIX はそのまま、パラメーターは初期値）。
+      Mod のアサインは MIX へのものだけ残して新しい MIX 番号に付け替え、パラメーターへのものは外す
+    合成（render.rs）：トラックの動画の絵（Transform の前）に左から順にかける。TrackTex.fx_work（動画と同じ大きさ2枚）を交互に使う
+    UI（app.rs）：GiockieTestApp.fx_master（[M]）/ track_fx_tab（開いているタブ）/ fx_picker: Option<FxPick { Add, Replace(slot) }>
+      / fx_picker_filter（絞り込み文字）　保存×。選択のオーバーレイは egui::Modal（effect_picker）
 動画プレイヤー
     ロード済みシーン（最大2つ）だけが持つ。PlayManager.players の (DeckSide, トラック番号) ごとに1つ。　保存×
     （「1. グローバル」の「ロード済みシーンのメモリ」を参照）

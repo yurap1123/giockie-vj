@@ -926,6 +926,15 @@ impl TrackEffect {
         }
     }
 
+    // ノブ番号 → 値 0〜255（params.len() と同じ番号なら MIX。ModTarget::TrackEffect の knob と同じ数え方）
+    pub fn knob(&self, knob: usize) -> Option<u8> {
+        if knob == self.params.len() { Some(self.mix) } else { self.params.get(knob).copied() }
+    }
+
+    pub fn knob_mut(&mut self, knob: usize) -> Option<&mut u8> {
+        if knob == self.params.len() { Some(&mut self.mix) } else { self.params.get_mut(knob) }
+    }
+
     // GPU に渡す (MIX, パラメーター)
     pub fn resolve(&self) -> (f32, Vec<f32>) {
         let def = self.kind.def();
@@ -1122,7 +1131,11 @@ impl Project {
                 .master_effects
                 .get(slot as usize)
                 .map(|fx| fx.knob as f32 / 255.0),
-            ModTarget::TrackEffect { .. } | ModTarget::LfoHz(_) => None,
+            ModTarget::TrackEffect { deck, track, slot, knob } => {
+                let fx = scene.deck(deck).tracks.get(track as usize)?.effects.get(slot as usize)?;
+                fx.knob(knob as usize).map(|v| v as f32 / 255.0)
+            }
+            ModTarget::LfoHz(_) => None,
         }
     }
 
@@ -1150,7 +1163,78 @@ impl Project {
                     fx.knob = (x * 255.0).round() as u8;
                 }
             }
-            ModTarget::TrackEffect { .. } | ModTarget::LfoHz(_) => {} // TODO: 第2段階・LFO 実装時
+            ModTarget::TrackEffect { deck, track, slot, knob } => {
+                if let Some(v) = scene
+                    .deck_mut(deck)
+                    .tracks
+                    .get_mut(track as usize)
+                    .and_then(|t| t.effects.get_mut(slot as usize))
+                    .and_then(|fx| fx.knob_mut(knob as usize))
+                {
+                    *v = (x * 255.0).round() as u8;
+                }
+            }
+            ModTarget::LfoHz(_) => {} // TODO: LFO 実装時
+        }
+    }
+
+    // トラックエフェクトの slot 番を消す（そこへの Mod のアサインは外し、後ろの番号は1つ詰める）
+    pub fn remove_track_effect(&mut self, scene_idx: usize, side: DeckSide, track: usize, slot: usize) {
+        let Some(t) = self.scenes.get_mut(scene_idx).and_then(|s| s.deck_mut(side).tracks.get_mut(track)) else {
+            return;
+        };
+        if slot >= t.effects.len() {
+            return;
+        }
+        t.effects.remove(slot);
+        for m in &mut self.mods {
+            m.assigns.retain(|a| {
+                !matches!(a.target, ModTarget::TrackEffect { deck, track: tr, slot: s, .. }
+                    if deck == side && tr as usize == track && s as usize == slot)
+            });
+            for a in &mut m.assigns {
+                if let ModTarget::TrackEffect { deck, track: tr, slot: s, .. } = &mut a.target
+                    && *deck == side
+                    && *tr as usize == track
+                    && *s as usize > slot
+                {
+                    *s -= 1;
+                }
+            }
+        }
+    }
+
+    // トラックエフェクトの slot 番の種類を替える（MIX はそのまま、パラメーターは初期値）
+    //   Mod のアサイン：MIX へのものは残し（番号を付け替える）、パラメーターへのものは外す（中身が別物になるので）
+    pub fn replace_track_effect(&mut self, scene_idx: usize, side: DeckSide, track: usize, slot: usize, kind: EffectKind) {
+        let Some(fx) = self
+            .scenes
+            .get_mut(scene_idx)
+            .and_then(|s| s.deck_mut(side).tracks.get_mut(track))
+            .and_then(|t| t.effects.get_mut(slot))
+        else {
+            return;
+        };
+        let old_mix = fx.params.len();
+        let mix = fx.mix;
+        *fx = TrackEffect { mix, ..TrackEffect::new(kind) };
+        let new_mix = fx.params.len() as u8;
+        let on_slot = |t: &ModTarget| {
+            matches!(t, ModTarget::TrackEffect { deck, track: tr, slot: s, .. }
+                if *deck == side && *tr as usize == track && *s as usize == slot)
+        };
+        for m in &mut self.mods {
+            m.assigns.retain(|a| match a.target {
+                ModTarget::TrackEffect { knob, .. } if on_slot(&a.target) => knob as usize == old_mix,
+                _ => true,
+            });
+            for a in &mut m.assigns {
+                if on_slot(&a.target)
+                    && let ModTarget::TrackEffect { knob, .. } = &mut a.target
+                {
+                    *knob = new_mix;
+                }
+            }
         }
     }
 }
@@ -1170,6 +1254,7 @@ pub fn mod_target_label(t: &ModTarget, master_effects: &[MasterEffect]) -> Strin
             Some(fx) => format!("FX {}", fx.name),
             None => format!("FX {}", slot + 1),
         },
+        // 名前（エフェクト名・パラメーター名）は Active シーンを見ないと分からないので番号で出す
         ModTarget::TrackEffect {
             deck,
             track,
@@ -1345,6 +1430,39 @@ mod tests {
         assert!((p.master_opacity - 0.5).abs() < 1e-6);
         assert!((s.deck_b.tracks[2].opacity - 0.4).abs() < 1e-6);
         assert_eq!(p.master_effects[1].knob, 128);
+    }
+
+    // トラックエフェクトのパラメーター・MIX に Mod / MIDI から書き込める。消す・替えるとアサイン先が付いていく
+    #[test]
+    fn track_effect_targets() {
+        let mut p = Project::default();
+        let tr = &mut p.scenes[0].deck_a.tracks[2];
+        tr.effects.push(TrackEffect::new(EffectKind::Monochrome)); // slot 0：パラメーター1つ
+        tr.effects.push(TrackEffect::new(EffectKind::RgbShift)); // slot 1：パラメーター2つ（knob 2 = MIX）
+        let fx = |slot, knob| ModTarget::TrackEffect { deck: DeckSide::A, track: 2, slot, knob };
+
+        p.set_target_value(0, fx(1, 2), 0.5); // RgbShift の MIX
+        p.set_target_value(0, fx(1, 0), 1.0); // RgbShift のズレ幅
+        let rgb = &p.scenes[0].deck_a.tracks[2].effects[1];
+        assert_eq!((rgb.mix, rgb.params[0]), (128, 255));
+        assert_eq!(p.target_value(0, fx(1, 2)), Some(128.0 / 255.0));
+        assert_eq!(p.target_value(0, fx(1, 3)), None); // そんなノブは無い
+
+        // slot 0 を消す → slot 0 へのアサインは外れ、slot 1 へのものは slot 0 に詰まる
+        let mut m = ModData::new_manual(ModId(1));
+        m.add_assign(fx(0, 0));
+        m.add_assign(fx(1, 2));
+        p.mods = vec![m];
+        p.remove_track_effect(0, DeckSide::A, 2, 0);
+        assert_eq!(p.scenes[0].deck_a.tracks[2].effects.len(), 1);
+        assert_eq!(p.mods[0].assigns.iter().map(|a| a.target).collect::<Vec<_>>(), vec![fx(0, 2)]);
+
+        // 種類を替える（RgbShift → Monochrome）→ MIX はそのまま、MIX へのアサインは新しい MIX 番号（1）へ
+        p.mods[0].add_assign(fx(0, 0)); // パラメーターへのアサインは外れる
+        p.replace_track_effect(0, DeckSide::A, 2, 0, EffectKind::Monochrome);
+        let mono = &p.scenes[0].deck_a.tracks[2].effects[0];
+        assert_eq!((mono.kind, mono.mix, mono.params.len()), (EffectKind::Monochrome, 128, 1));
+        assert_eq!(p.mods[0].assigns.iter().map(|a| a.target).collect::<Vec<_>>(), vec![fx(0, 1)]);
     }
 
     // マスターエフェクトを並べ替え・削除すると、アサイン先の番号も付いていく
