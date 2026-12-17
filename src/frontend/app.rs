@@ -1,9 +1,10 @@
 // UI（担当：UI チーム）
 //
 // 手書き図のレイアウト
-//   上段：出力 / A出力・B出力 / Efect / mod / そざい setting
+//   上段：出力 / A出力・B出力 / Efect / mod
 //   中段：シーンタブ ＋ BPM バー
-//   下段：Deck A（8×8）｜縦クロスフェーダー｜Deck B（8×8）｜そざいパレット ＋ [Go Node]
+//   下段：Deck A（8×8）｜縦クロスフェーダー｜Deck B（8×8）
+//   右列（上から下まで1本）：そざい setting ＋ そざいパレット ＋ [Go Node]
 //
 // 今は「見た目だけ」。映像・保存・BPM は各チームのスタブ関数を呼んでいるだけ
 
@@ -20,7 +21,7 @@ use std::sync::mpsc::{Receiver, Sender};
 
 // サイズの目安（見た目調整はここをいじる）
 const TOP_HEIGHT: f32 = 230.0;
-const PALETTE_WIDTH: f32 = 230.0;
+const PALETTE_WIDTH: f32 = 260.0; // 右列（そざい setting ＋ そざいパレット）の幅
 const FADER_WIDTH: f32 = 56.0;
 // Deck（1トラック = [LIVE サムネ] [操作カード] [ブロック × n]）
 // 大きさは固定。全画面で「縦に約5トラック・横に約5ブロック」見える大きさ。
@@ -1006,8 +1007,6 @@ impl GiockieTestApp {
             self.effect_panel(ui);
             ui.separator();
             self.mod_panel(ui);
-            ui.separator();
-            self.asset_setting_panel(ui);
         });
     }
 
@@ -3797,6 +3796,27 @@ impl eframe::App for GiockieTestApp {
         ctx.request_repaint(); // BPM ランプと S 点滅のため常に再描画
 
         // ---- レイアウト（Panel は外側から順に出す） ----
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.weak(&self.status_text);
+        });
+
+        // 右列：上段・中段より先に出して、上から下まで1本につなげる
+        //   上：そざい setting（上段と同じ高さ）／ 下：そざいパレット ＋ [Go Node]
+        egui::Panel::right("palette")
+            .exact_size(PALETTE_WIDTH)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("asset_setting")
+                    .max_height(TOP_HEIGHT - 8.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.asset_setting_panel(ui));
+                ui.separator();
+                ui.strong("そざい");
+                self.palette(ui);
+            });
+
+        // 上段・中段は右列の左側だけに出る（BPM バーも中段の右端＝右列のすぐ左に来る）
         egui::Panel::top("top_area")
             .exact_size(TOP_HEIGHT)
             .show(ui, |ui| {
@@ -3809,17 +3829,6 @@ impl eframe::App for GiockieTestApp {
             self.scene_bar(ui);
             ui.add_space(2.0);
         });
-
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.weak(&self.status_text);
-        });
-
-        egui::Panel::right("palette")
-            .exact_size(PALETTE_WIDTH)
-            .show(ui, |ui| {
-                ui.strong("そざい");
-                self.palette(ui);
-            });
 
         egui::CentralPanel::default().show(ui, |ui| match self.ui_sel.screen {
             ScreenMode::Normal => self.decks_area(ui),
