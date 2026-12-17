@@ -1411,7 +1411,7 @@ impl GiockieTestApp {
                     .fill(fill)
                     .corner_radius(4.0);
                 let r = ui.add_sized([56.0, 20.0], btn).on_hover_text(
-                    "押すとアサインできる場所が光る。クリックでアサイン（Esc かもう一度押すとやめる）",
+                    "押すとアサインできる場所が光る。クリックでアサイン、アサイン済の所をクリックで外す（Esc かもう一度押すとやめる）",
                 );
                 self.listen_button = Some(r.rect);
                 if r.clicked() {
@@ -1496,9 +1496,11 @@ impl GiockieTestApp {
         }
         let spots = std::mem::take(&mut self.mod_spots);
         let msg = format!(
-            "Mod{} の Listen 中：光っている所をクリックでアサイン（Esc でやめる）",
+            "Mod{} の Listen 中：光っている所をクリックでアサイン／「アサイン済」をクリックで外す（Esc でやめる）",
             mi + 1
         );
+        // この Mod にもうアサインされている所には「アサイン済」の札を付ける
+        let assigned: Vec<ModTarget> = self.project.mods[mi].assigns.iter().map(|a| a.target).collect();
         let click = spot_overlay(
             ctx,
             "mod_listen_overlay",
@@ -1506,14 +1508,20 @@ impl GiockieTestApp {
             self.listen_button,
             &msg,
             None,
-            |_| None,
+            |t| assigned.contains(t).then(|| "アサイン済".to_owned()),
         );
         if click.button {
             self.listen = None;
         }
         if let Some(t) = click.left {
-            self.project.mods[mi].add_assign(t);
-            self.listen = None; // アサインしたら Listen 終了
+            // もうアサインされている所をクリック → 外す（トグル）
+            let m = &mut self.project.mods[mi];
+            if let Some(k) = m.assigns.iter().position(|a| a.target == t) {
+                m.assigns.remove(k);
+            } else {
+                m.add_assign(t);
+            }
+            self.listen = None; // アサイン／解除したら Listen 終了
         }
     }
 
