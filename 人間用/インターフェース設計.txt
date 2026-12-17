@@ -342,6 +342,13 @@ MIDI（src/function/midi.rs ＋ app.rs）
       ・deferred は使わない。eframe はどのウィンドウも同じスレッドで描くので、ウィンドウごとに描き直しを頼む deferred だと
         フォーカスのあるウィンドウばかり描かれて、もう片方が止まった（出力をクリック → 操作画面の再生が止まる。
         操作画面に戻す → 出力が止まったまま）。immediate なら毎フレーム両方描かれる（2画面とも 60fps を確認）
+画面の並び（src/frontend/app.rs の ui()。egui の Panel は出した順に外側から場所を取る）
+    ① ステータス行（Panel::bottom "status"）… 画面の横いっぱい
+    ② 右列（Panel::right "palette"、幅 PALETTE_WIDTH = 260）… 上から下まで1本
+       上：asset_setting_panel（そざい setting。高さ TOP_HEIGHT − 8 までで縦スクロール）／ 下：palette（そざいパレット ＋ [Go Node]）
+    ③ 上段（Panel::top "top_area"、高さ TOP_HEIGHT）・④ 中段（scene_bar）… 右列の左側だけ
+    ⑤ 下段（CentralPanel）… Deck A / フェーダー / Deck B（Node 画面の時はノードエディタ）
+    ※ ②を③④より先に出すこと（後にすると右列が上段の下からしか始まらない）
 UIの「今どこを選択中か」
     GiockieTestApp.ui_sel: UiSelection　保存×
     UiSelection {
