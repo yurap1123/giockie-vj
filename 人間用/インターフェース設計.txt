@@ -136,6 +136,11 @@ mod の設定値（mod パネルの Mod1, Mod2 … のタブ）
           出力解像度は D&D した時の AppSettings の値（start_import(job, 元, workspace, (出力幅, 出力高さ), tx) で渡す）
           後で出力解像度を変えても描き直さない（入れ直すとその解像度で入る）。ライブラリは resvg
         TODO：HAP 変換、Pic を1フレームの動画に変換
+        今の Pic の再生：画像ファイルのまま ffmpeg で読む（player.rs の VideoPlayer::play）
+          静止画（png jpg jpeg bmp webp。player::is_still_image）は -re -loop 1 -framerate 25 で同じ絵を出し続ける
+          ⚠ 動画と同じ -stream_loop -1 を使うと、JPG は ffmpeg が1枚も出さずに止まったまま（出力が黒いまま）だった
+          ⚠ -framerate を 5 にすると PNG は最初の1枚まで約 2.7 秒かかった（25 なら約 0.2 秒）
+          GIF は動くことがあるので動画と同じ -stream_loop -1
     シェーダーの取り込み：project::import_shader(元ファイル, workspace) -> Result<AssetData, String>
         設定の一覧から選んだ時。/hap/ にコピーするだけ（.txt の ISF もそのまま）
     素材サムネ：GiockieTestApp.thumbnails: HashMap<AssetId, egui::TextureHandle>　保存×

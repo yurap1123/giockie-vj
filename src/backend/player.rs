@@ -80,8 +80,16 @@ impl VideoPlayer {
             //   ・速度を変えて play() し直すと頭からになる → 今の位置を覚えて -ss で渡す
             //   ・speed は DragValue で、ドラッグ中は毎フレーム値が変わる → 再起動は 0.15 秒ほど間を空ける（デバウンス）か、
             //     drag_stopped() で確定する。sync_scene で (素材ID, speed) を比べるようにする場合も同じ
+            // 静止画（[Pic]）は -stream_loop ではなく画像用の -loop 1 で同じ絵を出し続ける
+            //   ⚠ JPG に -stream_loop -1 を使うと ffmpeg が1枚も出さずに止まったままになり、出力が黒いままだった
+            //   1 秒に 25 枚（-framerate を 5 にすると PNG は最初の1枚が出るまで約 2.7 秒かかった。25 なら約 0.2 秒）
+            let input_args: &[&str] = if is_still_image(&path_buf) {
+                &["-re", "-loop", "1", "-framerate", "25"]
+            } else {
+                &["-re", "-stream_loop", "-1"]
+            };
             let Ok(mut child) = FfmpegCommand::new()
-                .args(["-re", "-stream_loop", "-1"])
+                .args(input_args)
                 .input(path_str)
                 .args([
                     "-vf",
@@ -141,6 +149,13 @@ impl Drop for VideoPlayer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+// 1枚の静止画か（ffmpeg の画像用の読み方 -loop 1 が使えるもの）
+//   GIF は動くことがあるので動画と同じ扱い（-stream_loop）。SVG は取り込み時に PNG になっている
+pub fn is_still_image(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp")
 }
 
 //最初の1フレームを切り出して返す関数
