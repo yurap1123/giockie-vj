@@ -347,7 +347,11 @@ mod tests {
     fn tap_jitter() {
         let p = 60.0 / 128.0;
         let jitter = [0.0, 0.02, -0.015, 0.01, -0.02, 0.015, 0.0, -0.01];
-        let secs: Vec<f64> = jitter.iter().enumerate().map(|(i, j)| i as f64 * p + j).collect();
+        let secs: Vec<f64> = jitter
+            .iter()
+            .enumerate()
+            .map(|(i, j)| i as f64 * p + j)
+            .collect();
         assert!(near_bpm(tap_secs(&secs), 128.0));
     }
 
@@ -356,7 +360,10 @@ mod tests {
     fn tap_double_and_reset() {
         assert!(near_bpm(tap_secs(&[0.0, 0.5, 1.0, 1.05, 1.5]), 120.0)); // 1.05 は二度押し
         // 120 で3回 → 10秒空けて 90 で3回 → 90
-        assert!(near_bpm(tap_secs(&[0.0, 0.5, 1.0, 11.0, 11.0 + 2.0 / 3.0, 11.0 + 4.0 / 3.0]), 90.0));
+        assert!(near_bpm(
+            tap_secs(&[0.0, 0.5, 1.0, 11.0, 11.0 + 2.0 / 3.0, 11.0 + 4.0 / 3.0]),
+            90.0
+        ));
     }
 }
 
