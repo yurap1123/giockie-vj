@@ -2779,7 +2779,7 @@ impl GiockieTestApp {
             let Some(kind) = crate::backend::project::asset_kind_of(&path) else {
                 self.notices.push(Notice {
                     title: format!("取り込めませんでした: {name}"),
-                    body: "対応していないファイルです（動画: mov mp4 m4v avi mkv webm wmv ／ 画像: png jpg jpeg bmp gif webp ／ シェーダー: fs frag glsl）".to_owned(),
+                    body: "対応していないファイルです（動画: mov mp4 m4v avi mkv webm wmv ／ 画像: png jpg jpeg bmp gif webp svg ／ シェーダー: fs frag glsl）".to_owned(),
                     is_error: true,
                 });
                 continue;
@@ -2790,6 +2790,7 @@ impl GiockieTestApp {
                 job,
                 path,
                 self.workspace_dir.clone(),
+                (self.settings.output_width, self.settings.output_height), // SVG はこの大きさに収めて PNG にする
                 self.import_tx.clone(),
             );
             self.importing.push(PendingImport { job, name, kind });

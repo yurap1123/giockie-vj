@@ -21,6 +21,8 @@ use zip::{CompressionMethod, ZipWriter};
 const VIDEO_EXTS: &[&str] = &["mov", "mp4", "m4v", "avi", "mkv", "webm", "wmv"];
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif", "webp"];
 const SHADER_DROP_EXTS: &[&str] = &["fs", "frag", "glsl"]; // D&D でも [FX] に入る（.txt は設定の一覧からだけ）
+// SVG も [Pic]。取り込む時に出力解像度に収まる大きさの PNG に描いて入れる（ffmpeg の多くは SVG を読めないため）
+const SVG_EXTS: &[&str] = &["svg", "svgz"];
 
 // AppData\Local\giockie-vj\workspace を取得（無ければ作る）
 pub fn get_workspace_dir() -> PathBuf {
@@ -68,7 +70,7 @@ pub fn asset_kind_of(path: &Path) -> Option<AssetKind> {
         .unwrap_or_default();
     if VIDEO_EXTS.contains(&ext.as_str()) {
         Some(AssetKind::Hap)
-    } else if IMAGE_EXTS.contains(&ext.as_str()) {
+    } else if IMAGE_EXTS.contains(&ext.as_str()) || SVG_EXTS.contains(&ext.as_str()) {
         Some(AssetKind::Pic)
     } else if SHADER_DROP_EXTS.contains(&ext.as_str()) {
         Some(AssetKind::Shader)
@@ -101,12 +103,15 @@ pub struct Imported {
 // D&D 時に /hap/ へコピー＆必要なら HAP 変換して、素材パレットに入れる AssetData を返す
 // （id は呼んだ側で振り直してよい）
 // ⚠ HAP 変換は時間がかかるので UI スレッドから直接呼ばない（start_import を使う）
+//   SVG は出力解像度（初期値 1920×1080）で PNG にする。解像度を指定するなら import_to_hap_detailed
 pub fn import_to_hap(src_path: &Path, workspace: &Path) -> Result<AssetData, String> {
-    import_to_hap_detailed(src_path, workspace).map(|i| i.asset)
+    let s = crate::backend::types::AppSettings::default();
+    import_to_hap_detailed(src_path, workspace, (s.output_width, s.output_height)).map(|i| i.asset)
 }
 
 // import_to_hap と同じだが、警告（HAP 変換失敗など）も返す
-pub fn import_to_hap_detailed(src_path: &Path, workspace: &Path) -> Result<Imported, String> {
+//   output … 出力解像度（SVG はこの中に収まる大きさで PNG に描く）
+pub fn import_to_hap_detailed(src_path: &Path, workspace: &Path, output: (u32, u32)) -> Result<Imported, String> {
     if !src_path.is_file() {
         return Err(format!("ファイルが見つかりません: {}", src_path.display()));
     }
@@ -129,9 +134,14 @@ pub fn import_to_hap_detailed(src_path: &Path, workspace: &Path) -> Result<Impor
         .and_then(|s| s.to_str())
         .unwrap_or("asset");
 
-    // 3. 動画は HAP 変換（.mov）、画像はそのままコピー
+    // 3. 動画は HAP 変換（.mov）、SVG は PNG に描く、画像はそのままコピー
     let mut warning = None;
     let final_name = match kind {
+        AssetKind::Pic if SVG_EXTS.contains(&ext.as_str()) => {
+            let dest_name = unique_name(&hap_dir, stem, "png");
+            rasterize_svg(src_path, &hap_dir.join(&dest_name), output)?;
+            dest_name
+        }
         AssetKind::Hap => {
             let dest_name = unique_name(&hap_dir, stem, "mov");
             match convert_to_hap(src_path, &hap_dir.join(&dest_name)) {
@@ -167,6 +177,35 @@ pub fn import_to_hap_detailed(src_path: &Path, workspace: &Path) -> Result<Impor
     })
 }
 
+// SVG を PNG に描く。縦横比はそのまま、max（出力解像度）の中に収まる一番大きい大きさにする（小さい SVG も拡大する）
+//   背景は透明のまま。文字は PC に入っているフォントで描く（無いフォントは似たもので代わりに描く）
+//   返り値は描いた大きさ
+pub fn rasterize_svg(src_path: &Path, dest_path: &Path, max: (u32, u32)) -> Result<(u32, u32), String> {
+    use resvg::{tiny_skia, usvg};
+    // フォントは初めて文字を描く時に1回だけ読む（時間がかかるので使い回す）
+    static FONTS: std::sync::LazyLock<usvg::FontdbResolver> = std::sync::LazyLock::new(usvg::FontdbResolver::system);
+    let data = fs::read(src_path).map_err(|e| format!("SVG が読めません: {e}"))?;
+    let opt = usvg::Options {
+        resources_dir: src_path.parent().map(Path::to_path_buf), // SVG の中から参照している画像の場所
+        ..usvg::Options::default()
+    };
+    let resolvers = usvg::Resolvers { font: &*FONTS, ..usvg::Resolvers::default() };
+    let tree = usvg::Tree::from_data(&data, &opt, &resolvers).map_err(|e| format!("SVG を読み取れません: {e}"))?;
+
+    let size = tree.size();
+    let (max_w, max_h) = (max.0.max(1) as f32, max.1.max(1) as f32);
+    let scale = (max_w / size.width()).min(max_h / size.height());
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("SVG の大きさが 0 です".to_owned());
+    }
+    let w = ((size.width() * scale).round() as u32).clamp(1, max.0.max(1));
+    let h = ((size.height() * scale).round() as u32).clamp(1, max.1.max(1));
+    let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or("SVG を描く場所を作れません")?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    pixmap.save_png(dest_path).map_err(|e| format!("PNG に書き出せません: {e}"))?;
+    Ok((w, h))
+}
+
 // シェーダー（[FX]）を /hap/ にコピーして素材にする（設定のシェーダー一覧から選んだ時）
 //   コードごとプロジェクトに入るので、別の PC で開いても動く。元のファイルを後で直しても、こちらは変わらない
 //   小さいファイルなので UI スレッドから呼んでよい
@@ -190,9 +229,16 @@ pub struct ImportResult {
 
 // D&D されたファイルを別スレッドで取り込む（HAP 変換中も UI が止まらない）
 // 終わったら tx に1回だけ結果が届く
-pub fn start_import(job: u64, src: PathBuf, workspace: PathBuf, tx: std::sync::mpsc::Sender<ImportResult>) {
+//   output … 出力解像度（SVG はこの中に収まる大きさで PNG にする）
+pub fn start_import(
+    job: u64,
+    src: PathBuf,
+    workspace: PathBuf,
+    output: (u32, u32),
+    tx: std::sync::mpsc::Sender<ImportResult>,
+) {
     std::thread::spawn(move || {
-        let result = import_to_hap_detailed(&src, &workspace).map(|imp| {
+        let result = import_to_hap_detailed(&src, &workspace, output).map(|imp| {
             let thumb = crate::backend::player::asset_media_path(&imp.asset, &workspace)
                 .and_then(|media| crate::backend::player::extract_thumbnail(&media));
             (imp.asset, thumb, imp.warning)
@@ -329,6 +375,48 @@ pub fn load_zip(zip_path: &Path, workspace: &Path) -> Result<Project, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // SVG：出力解像度に収まる大きさの PNG になって [Pic] に入る（縦横比はそのまま・小さい SVG も拡大）
+    #[test]
+    fn svg_becomes_png_in_output_size() {
+        let dir = std::env::temp_dir().join(format!("giockie_svg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 横長 100×50：左半分が赤、右半分は透明
+        let wide = dir.join("wide.svg");
+        fs::write(&wide, r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="50" height="50" fill="#ff0000"/></svg>"##).unwrap();
+        // 縦長 viewBox だけ（width・height なし）
+        let tall = dir.join("tall.svg");
+        fs::write(&tall, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 40"><rect width="10" height="40" fill="blue"/></svg>"#).unwrap();
+
+        let out = dir.join("out.png");
+        assert_eq!(rasterize_svg(&wide, &out, (1920, 1080)).unwrap(), (1920, 960));
+        let png = tiny_skia_png(&out);
+        assert_eq!(png.pixel(100, 480).map(|p| (p.red(), p.alpha())), Some((255, 255)), "左は赤");
+        assert_eq!(png.pixel(1800, 480).map(|p| p.alpha()), Some(0), "右は透明のまま");
+        assert_eq!(rasterize_svg(&tall, &out, (1920, 1080)).unwrap(), (270, 1080));
+        assert_eq!(rasterize_svg(&wide, &out, (1280, 720)).unwrap(), (1280, 640));
+        // 文字は PC のフォントで描く（何も描かれなければフォントが読めていない）
+        let text = dir.join("text.svg");
+        fs::write(&text, r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><text x="10" y="70" font-size="60" fill="white">VJ あ</text></svg>"#).unwrap();
+        rasterize_svg(&text, &out, (400, 200)).unwrap();
+        let png = tiny_skia_png(&out);
+        assert!(png.pixels().iter().filter(|p| p.alpha() > 0).count() > 500, "文字が描かれている");
+        assert!(rasterize_svg(&dir.join("none.svg"), &out, (1920, 1080)).is_err());
+        fs::write(dir.join("broken.svg"), "<svg").unwrap();
+        assert!(rasterize_svg(&dir.join("broken.svg"), &out, (1920, 1080)).is_err());
+
+        // 取り込み：/hap/ に PNG で入り、種類は Pic
+        let ws = dir.join("ws");
+        let imp = import_to_hap_detailed(&wide, &ws, (1920, 1080)).unwrap();
+        assert_eq!((imp.asset.kind, imp.asset.source.as_str()), (AssetKind::Pic, "hap/wide.png"));
+        assert!(ws.join("hap/wide.png").is_file() && !ws.join("hap/wide.svg").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn tiny_skia_png(path: &Path) -> resvg::tiny_skia::Pixmap {
+        resvg::tiny_skia::Pixmap::load_png(path).unwrap()
+    }
 
     #[test]
     fn test_import_save_and_load_zip() {

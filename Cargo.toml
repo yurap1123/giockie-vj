@@ -24,6 +24,7 @@ sysinfo = "0.40.5" # CPU・RAM の使用率（出力の右の表示）
 naga = { version = "30.0.2", features = ["glsl-in"] }
 wgpu = { version = "30.0.2", default-features = false, features = ["naga-ir"] } # 変換したシェーダーをそのまま渡す（naga-ir）
 pollster = "1" # シェーダーのエラーを待って受け取る（wgpu の pop_error_scope）
+resvg = "0.51"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_Performance"] } # モニター一覧、GPU 使用率（PDH）

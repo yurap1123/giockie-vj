@@ -130,7 +130,11 @@ mod の設定値（mod パネルの Mod1, Mod2 … のタブ）
     }
     取り込み：project::import_to_hap(元ファイル, workspace) -> Result<AssetData, String>
         今は /hap/ にそのままコピーするだけ（同名があれば 名前_1, 名前_2 …）。id は呼んだ側で振り直す
-        動画（mov mp4 m4v avi mkv webm wmv）→ Hap、画像（png jpg jpeg bmp gif webp）→ Pic、シェーダー（fs frag glsl）→ Shader
+        動画（mov mp4 m4v avi mkv webm wmv）→ Hap、画像（png jpg jpeg bmp gif webp svg svgz）→ Pic、シェーダー（fs frag glsl）→ Shader
+        SVG：project::rasterize_svg(元, 書き出し先, (出力幅, 出力高さ)) で PNG に描いて /hap/名前.png に入れる（SVG 自体は入れない）
+          縦横比そのままで出力解像度に収まる一番大きい大きさ（小さい SVG も拡大）。背景は透明のまま。文字は PC のフォントで描く
+          出力解像度は D&D した時の AppSettings の値（start_import(job, 元, workspace, (出力幅, 出力高さ), tx) で渡す）
+          後で出力解像度を変えても描き直さない（入れ直すとその解像度で入る）。ライブラリは resvg
         TODO：HAP 変換、Pic を1フレームの動画に変換
     シェーダーの取り込み：project::import_shader(元ファイル, workspace) -> Result<AssetData, String>
         設定の一覧から選んだ時。/hap/ にコピーするだけ（.txt の ISF もそのまま）
