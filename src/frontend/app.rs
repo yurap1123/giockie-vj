@@ -2620,6 +2620,15 @@ impl GiockieTestApp {
                 if r.clicked() {
                     select_slot = Some(s);
                 }
+                // 右クリック：メニューから素材を外す（ブロックを空にする。素材パレットからは消えない）
+                if asset.is_some() {
+                    r.context_menu(|ui| {
+                        if ui.button("ブロックを空にする").clicked() {
+                            set_asset = Some((s, None));
+                            ui.close();
+                        }
+                    });
+                }
             }
             // ブロックの列全体 = ブロック切り替えのアサイン先
             if !locked && blocks_rect.is_positive() {
