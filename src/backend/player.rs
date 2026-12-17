@@ -73,6 +73,27 @@ impl VideoPlayer {
                 return;
             };
 
+            // 静止画（png / jpg / bmp）：1回だけ読んで、同じ絵を出し続ける
+            //   -stream_loop -1 で読むと、JPEG によっては ffmpeg が1枚も出さなくなる（出力に映らない）ため。
+            //   毎フレーム読み直さないので軽い。合成側は前の絵を持っているので、たまに送り直すだけでよい
+            if is_still_image(&path_buf) {
+                let Some(frame) = read_still(&path_buf) else { return };
+                let mut waited = STILL_RESEND; // 最初はすぐ送る
+                while !stop_clone.load(Ordering::Relaxed) {
+                    if waited >= STILL_RESEND {
+                        let vf = VideoFrame { width: frame.width, height: frame.height, rgba: frame.rgba.clone() };
+                        if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(vf) {
+                            break;
+                        }
+                        waited = std::time::Duration::ZERO;
+                    }
+                    // 止める時（stop が join で待つ）にすぐ抜けられるよう、短く区切って寝る
+                    thread::sleep(STILL_TICK);
+                    waited += STILL_TICK;
+                }
+                return;
+            }
+
             // -re: 元の動画のFPSで再生 / -stream_loop -1: 無限ループ
             // TODO(再生速度): SlotData.speed はまだ ffmpeg に渡していない（保存されるだけで効かない）。実装するときの注意：
             //   ・-re は「1.0倍速で読む」ブレーキなので倍速が効かない → "-re" を "-readrate", "{speed}" に替える（FFmpeg 5.0 以降）
@@ -134,6 +155,39 @@ impl VideoPlayer {
         }
         latest
     }
+}
+
+// 静止画を送り直す間隔（合成側は前の絵を持ち続けるので、念のため）と、止める合図を見る間隔
+const STILL_RESEND: std::time::Duration = std::time::Duration::from_millis(500);
+const STILL_TICK: std::time::Duration = std::time::Duration::from_millis(10);
+
+// ループ再生せずに1回読めばよい静止画か（拡張子で見る。gif / webp はアニメのことがあるので動画と同じに扱う）
+pub fn is_still_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["png", "jpg", "jpeg", "bmp"].contains(&e.to_ascii_lowercase().as_str()))
+}
+
+// 静止画を1枚読む（動画と同じく最大幅 1280px に縮める）
+fn read_still(path: &Path) -> Option<VideoFrame> {
+    let mut child = FfmpegCommand::new()
+        .input(path.to_str()?)
+        .args(["-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-f", "rawvideo", "-pix_fmt", "rgba"])
+        .output("-")
+        .spawn()
+        .ok()?;
+    let mut result = None;
+    if let Ok(iter) = child.iter() {
+        for event in iter {
+            if let FfmpegEvent::OutputFrame(f) = event {
+                result = Some(VideoFrame { width: f.width as usize, height: f.height as usize, rgba: f.data });
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    result
 }
 
 // アプリ終了時に必ず裏のffmpegを止める安全装置
@@ -311,4 +365,60 @@ pub fn start_standby_preload(
         });
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn still_image_by_extension() {
+        assert!(is_still_image(Path::new("a/b.JPG")));
+        assert!(is_still_image(Path::new("b.png")));
+        assert!(!is_still_image(Path::new("b.gif"))); // アニメのことがある
+        assert!(!is_still_image(Path::new("b.mov")));
+    }
+
+    // 静止画を再生 → 絵が届き、止める時にすぐ止まる（ffmpeg が要る）
+    //   GIOCKIE_TEST_IMAGE に画像のパスを入れると、その画像でも試す
+    //   cargo test -- --ignored still_image_plays
+    #[test]
+    #[ignore]
+    fn still_image_plays() {
+        ensure_ffmpeg().unwrap();
+        let dir = std::env::temp_dir().join("giockie-player-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = dir.join("still.jpg");
+        let mut c = FfmpegCommand::new()
+            .args(["-f", "lavfi"])
+            .input("color=c=red:s=650x365")
+            .args(["-frames:v", "1"])
+            .overwrite()
+            .output(made.to_str().unwrap())
+            .spawn()
+            .unwrap();
+        let _ = c.wait();
+
+        let mut paths = vec![made];
+        if let Ok(p) = std::env::var("GIOCKIE_TEST_IMAGE") {
+            paths.push(PathBuf::from(p));
+        }
+        for path in paths {
+            let mut p = VideoPlayer::new();
+            p.play(&path);
+            let t0 = Instant::now();
+            let frame = loop {
+                if let Some(f) = p.try_recv_latest_frame() {
+                    break f;
+                }
+                assert!(t0.elapsed() < Duration::from_secs(10), "{} の絵が届かない", path.display());
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(frame.rgba.len(), frame.width * frame.height * 4);
+            let t1 = Instant::now();
+            p.stop();
+            assert!(t1.elapsed() < Duration::from_millis(200), "止まるのが遅い");
+        }
+    }
 }
