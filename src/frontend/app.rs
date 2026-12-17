@@ -115,6 +115,9 @@ pub struct GiockieTestApp {
     pub importing: Vec<PendingImport>, // 取り込み中（素材パレットに「Converting」の四角を出す）
     pub next_import_job: u64,
     pub unconverted: std::collections::HashSet<AssetId>, // HAP に変換できなかった素材（⚠ を付ける）
+    // プロジェクトを開いた時の [Vid][Pic] のサムネ作り直し（別スレッド）の受け取り口。
+    //   別のプロジェクトを開き直したら差し替える（古いスレッドの結果は届かなくなる）
+    pub reload_thumbs_rx: Option<Receiver<(AssetId, crate::backend::types::VideoFrame)>>,
     pub notices: Vec<Notice>, // 画面に出すお知らせ（取り込み失敗・警告など）
 }
 
@@ -232,6 +235,7 @@ impl Default for GiockieTestApp {
             importing: Vec::new(),
             next_import_job: 0,
             unconverted: std::collections::HashSet::new(),
+            reload_thumbs_rx: None,
             notices: Vec::new(),
             project: Project::default(),
             workspace_dir: crate::backend::project::get_workspace_dir(),
@@ -2896,6 +2900,7 @@ impl GiockieTestApp {
                     r.reset_assets(); // 素材の番号が振り直されるので、作ったシェーダーを捨てる
                 }
                 self.project = loaded;
+                self.start_reload_thumbs(); // [Vid][Pic] のサムネを作り直す（[FX] は poll_shader_thumbs が頼み直す）
                 self.link_bpm = None; // 開いたプロジェクトの BPM で Link のテンポを変えない（Link 中は Link の BPM に合わせる）
                 self.status_text = format!("読み込み完了: {}", zip_path.display());
             }
@@ -2906,6 +2911,66 @@ impl GiockieTestApp {
                     is_error: true,
                 });
             }
+        }
+    }
+
+    // プロジェクトを開いた時：[Vid][Pic] のサムネを別スレッドで作り直す（ffmpeg で最初の1フレームを切り出す）
+    //   サムネは保存していないので、開いた後に毎回作る。出来た順に poll_reload_thumbs で受け取る
+    fn start_reload_thumbs(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let workspace = self.workspace_dir.clone();
+        let assets: Vec<AssetData> = self
+            .project
+            .assets
+            .iter()
+            .filter(|a| matches!(a.kind, AssetKind::Hap | AssetKind::Pic))
+            .cloned()
+            .collect();
+        // HAP に変換できずに元の動画のまま入っているもの（/hap/ の .mov 以外の [Vid]）は ⚠ を付け直す
+        for a in assets.iter().filter(|a| a.kind == AssetKind::Hap) {
+            if !a.source.to_ascii_lowercase().ends_with(".mov") {
+                self.unconverted.insert(a.id);
+            }
+        }
+        std::thread::spawn(move || {
+            for a in assets {
+                let frame = crate::backend::player::asset_media_path(&a, &workspace)
+                    .and_then(|media| crate::backend::player::extract_thumbnail(&media));
+                if let Some(frame) = frame
+                    && tx.send((a.id, frame)).is_err()
+                {
+                    return; // 別のプロジェクトを開き直した（受け取り口が捨てられた）
+                }
+            }
+        });
+        self.reload_thumbs_rx = Some(rx);
+    }
+
+    // start_reload_thumbs で出来たサムネを受け取る（毎フレーム）
+    fn poll_reload_thumbs(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.reload_thumbs_rx else { return };
+        let mut done = Vec::new();
+        let mut finished = false;
+        loop {
+            match rx.try_recv() {
+                Ok(item) => done.push(item),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = true; // 全部終わった
+                    break;
+                }
+            }
+        }
+        if finished {
+            self.reload_thumbs_rx = None;
+        }
+        for (id, frame) in done {
+            if !self.project.assets.iter().any(|a| a.id == id) {
+                continue;
+            }
+            let img = egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+            let tex = ctx.load_texture(format!("asset_{}", id.0), img, egui::TextureOptions::LINEAR);
+            self.thumbnails.insert(id, tex);
         }
     }
 
@@ -3789,6 +3854,7 @@ impl eframe::App for GiockieTestApp {
         self.poll_standby();
         self.handle_file_drop(&ctx);
         self.poll_shader_thumbs(&ctx);
+        self.poll_reload_thumbs(&ctx);
         self.handle_shortcuts(&ctx);
         self.show_notices(&ctx);
         self.settings_window(&ctx);

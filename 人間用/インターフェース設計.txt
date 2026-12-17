@@ -139,6 +139,10 @@ mod の設定値（mod パネルの Mod1, Mod2 … のタブ）
     シェーダーの取り込み：project::import_shader(元ファイル, workspace) -> Result<AssetData, String>
         設定の一覧から選んだ時。/hap/ にコピーするだけ（.txt の ISF もそのまま）
     素材サムネ：GiockieTestApp.thumbnails: HashMap<AssetId, egui::TextureHandle>　保存×
+      保存しないので、プロジェクトを開いた時に start_reload_thumbs() で [Vid][Pic] を別スレッドで作り直す
+      （ffmpeg で最初の1フレームを切り出す。出来た順に poll_reload_thumbs が毎フレーム受け取る。
+        受け取り口 reload_thumbs_rx は開くたびに差し替えるので、前のプロジェクトの分は届かない）
+      ⚠（HAP に変換できなかった印）も開いた時に付け直す：/hap/ の [Vid] で .mov 以外のもの
       Shader の素材は GiockieTestApp.shader_asset_state: HashMap<AssetId, ShaderThumbState> にも状態を持つ
       （Pending 作り中 / Ready { tex, description, credit, has_image_input } / Failed(エラー)）
       無ければ毎フレーム poll_shader_thumbs で ShaderThumbWorker に頼む（プロジェクトを開いた時・D&D した時もこれで出る）
