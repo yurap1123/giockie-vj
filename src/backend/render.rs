@@ -18,6 +18,7 @@
 
 use crate::backend::gpu::{BlendPass, CrossfadePass, EffectPass, GeneratorPass, GpuTexture, GpuTimer};
 use crate::backend::isf::FrameValues;
+use crate::backend::recorder::{CapturedFrame, FrameCapture};
 use crate::backend::types::{
     AssetData, AssetId, AssetKind, BlendMode, DeckSide, EffectKind, MasterEffect, SceneData, TRACKS_PER_DECK, Transform2D,
     VideoFrame, moved_index, shader_render_size,
@@ -134,6 +135,8 @@ pub struct VjRenderer {
     master_work: [GpuTexture; 2],
     main: GpuTexture,
     main_id: egui::TextureId,
+    capture: Option<FrameCapture>, // 録画中だけ：Main を毎フレーム CPU に読み戻す
+    captured: Vec<CapturedFrame>,   // 読み戻せた絵（take_captured で渡す）
 }
 
 fn deck_index(side: DeckSide) -> usize {
@@ -188,6 +191,8 @@ impl VjRenderer {
             ],
             main,
             main_id,
+            capture: None,
+            captured: Vec::new(),
         }
     }
 
@@ -221,6 +226,21 @@ impl VjRenderer {
             .into_iter()
             .map(|((s, t), v)| if s == side { ((s, moved_index(t, from, to)), v) } else { ((s, t), v) })
             .collect();
+    }
+
+    // 録画：オンの間、毎フレーム Main を CPU に読み戻す（take_captured で受け取る）
+    pub fn set_capture(&mut self, on: bool) {
+        if !on {
+            self.capture = None;
+            self.captured.clear();
+        } else if self.capture.as_ref().is_none_or(|c| c.size() != (self.width, self.height)) {
+            self.capture = Some(FrameCapture::new(&self.state.device, self.width, self.height));
+        }
+    }
+
+    // 読み戻せた Main の絵（古い順）
+    pub fn take_captured(&mut self) -> Vec<CapturedFrame> {
+        std::mem::take(&mut self.captured)
     }
 
     // 別のプロジェクトを開いた時に呼ぶ（素材の番号が振り直されるので、作ったシェーダーと絵を捨てる）
@@ -477,7 +497,14 @@ impl VjRenderer {
                 tm.copy(&mut enc);
             }
         }
+        // 録画中：できあがった Main を読み戻し用へコピー
+        if let Some(c) = &mut self.capture {
+            c.copy(&mut enc, &self.main);
+        }
         queue.submit([enc.finish()]);
+        if let Some(c) = &mut self.capture {
+            c.after_submit();
+        }
 
         // 読み戻しを頼み、届いていれば重さ（1画素あたり）を覚える
         let mut measuring = false;
@@ -487,8 +514,13 @@ impl VjRenderer {
                 measuring = true;
             }
         }
-        if measuring {
+        if measuring || self.capture.is_some() {
             let _ = device.poll(wgpu::PollType::Poll); // 待たない（届いた分の知らせを受け取るだけ）
+        }
+        if let Some(c) = &mut self.capture {
+            self.captured.extend(c.take());
+        }
+        if measuring {
             for tt in self.tracks.values_mut() {
                 let Some(ms) = tt.timer.as_mut().and_then(|tm| tm.take_ms()) else { continue };
                 tt.gpu_ms = Some(ms);

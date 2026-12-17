@@ -13,6 +13,8 @@ use crate::function::midi::{MidiEngine, MidiEvent, soft_takeover};
 use crate::backend::player::{PlayManager, StandbyResult, start_standby_preload};
 use crate::backend::render::{RenderInput, RenderOutputs, VjRenderer};
 use crate::backend::types::*;
+
+mod export; // 動画出力（設定 → 動画出力・[● REC]）
 use eframe::egui;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -115,6 +117,11 @@ pub struct GiockieTestApp {
     pub next_import_job: u64,
     pub unconverted: std::collections::HashSet<AssetId>, // HAP に変換できなかった素材（⚠ を付ける）
     pub notices: Vec<Notice>, // 画面に出すお知らせ（取り込み失敗・警告など）
+    // ---- 動画出力（保存しない。設定は AppSettings.export） ----
+    pub recorder: Option<crate::backend::recorder::Recorder>, // 録画中だけ Some
+    pub recording: Option<crate::backend::recorder::RecordingInfo>, // 最後に録画したもの（書き出せる）
+    pub export_view: export::ExportView, // 動画出力タブの範囲指定・プレビュー
+    pub export_job: Option<crate::backend::recorder::ExportJob>, // 書き出し中だけ Some
 }
 
 // 取り込み中の1件（素材パレットの仮の四角）
@@ -208,6 +215,7 @@ pub enum SettingsTab {
     Link,          // Ableton Link / Pioneer Beat Link（PCごと。環境設定に保存）
     Midi,          // MIDI マッピング（PCごと。環境設定に保存）
     MasterEffects, // マスターエフェクト（プロジェクト設定）
+    Export,        // 動画出力（録画した出力を範囲を選んで動画ファイルにする。設定は PC ごと）
 }
 
 // 画面右下に出すお知らせ
@@ -283,6 +291,10 @@ impl Default for GiockieTestApp {
             renderer: None,
             outputs: RenderOutputs::default(),
             status_text: ffmpeg_status,
+            recorder: None,
+            recording: None,
+            export_view: export::ExportView::default(),
+            export_job: None,
         }
     }
 }
@@ -984,6 +996,7 @@ impl GiockieTestApp {
                 ui.set_max_width(320.0);
                 ui.horizontal(|ui| {
                     ui.label("出力");
+                    self.rec_button(ui);
                     ui.add(egui::Label::new(egui::RichText::new(&self.perf.text).size(9.5).weak()).truncate())
                         .on_hover_text(format!("{}\n\n{}", self.perf.text, self.perf.tooltip));
                 });
@@ -2999,6 +3012,7 @@ impl GiockieTestApp {
                         SettingsTab::MasterEffects,
                         "マスターエフェクト",
                     );
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Export, "動画出力");
                 });
                 ui.separator();
                 match self.settings_tab {
@@ -3007,6 +3021,7 @@ impl GiockieTestApp {
                     SettingsTab::Midi => self.settings_midi(ui),
                     SettingsTab::Link => self.settings_link(ui),
                     SettingsTab::MasterEffects => self.settings_master_effects(ui),
+                    SettingsTab::Export => self.settings_export(ui),
                 }
             });
         if self.settings_open && !open {
@@ -3793,6 +3808,7 @@ impl eframe::App for GiockieTestApp {
         self.show_notices(&ctx);
         self.settings_window(&ctx);
         self.update_video(&ctx);
+        self.record_tick(&ctx); // 録画（Main を読み戻して ffmpeg へ）・書き出しの進み具合
         self.fullscreen_output(&ctx);
         ctx.request_repaint(); // BPM ランプと S 点滅のため常に再描画
 
@@ -3836,5 +3852,6 @@ impl eframe::App for GiockieTestApp {
 
     fn on_exit(&mut self) {
         self.save_settings();
+        self.export_shutdown(); // 録画を止めて一時ファイルを消す
     }
 }

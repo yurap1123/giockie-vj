@@ -792,6 +792,7 @@ pub struct AppSettings {
     pub link_quantum: f64,                 // 何拍で1小節か（Link の位相合わせの単位。初期値 4）
     pub shader_folders: Vec<String>,       // [FX] のシェーダーを探すフォルダ（中のフォルダも探す）
     pub shader_max_height: u32,            // [FX] を描く解像度の上限（縦のピクセル数。横は出力の縦横比で決まる）
+    pub export: ExportSettings,            // 動画出力（録画した出力を動画ファイルにする）の設定
 }
 
 impl Default for AppSettings {
@@ -807,9 +808,124 @@ impl Default for AppSettings {
             link_quantum: 4.0,
             shader_folders: Vec::new(),
             shader_max_height: 1080,
+            export: ExportSettings::default(),
         }
     }
 }
+
+// ---------- 動画出力（環境設定に保存） ----------
+//   [録画] で出力（Main）をためておき、設定 → 動画出力 で範囲を選んで書き出す。
+//   書き出す長さが範囲より長い時は、範囲をくり返して埋める。音は入らない。
+
+// 書き出す形式（プリセット）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ExportFormat {
+    #[default]
+    Mp4H264, // MP4 / H.264
+    Mp4Av1,  // MP4 / AV1
+    Mp4Vp9,  // MP4 / VP9
+    Gif,     // GIF（アニメ）
+    Webp,    // WebP（アニメ）
+    Hap,     // HAP（.mov）VJ 用。そのまま素材パレットに入れられる
+    ProRes,  // ProRes（.mov）編集ソフト用
+}
+
+impl ExportFormat {
+    pub const ALL: [ExportFormat; 7] = [
+        ExportFormat::Mp4H264,
+        ExportFormat::Mp4Av1,
+        ExportFormat::Mp4Vp9,
+        ExportFormat::Gif,
+        ExportFormat::Webp,
+        ExportFormat::Hap,
+        ExportFormat::ProRes,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportFormat::Mp4H264 => "MP4 / H.264",
+            ExportFormat::Mp4Av1 => "MP4 / AV1",
+            ExportFormat::Mp4Vp9 => "MP4 / VP9",
+            ExportFormat::Gif => "GIF",
+            ExportFormat::Webp => "WebP",
+            ExportFormat::Hap => "HAP（.mov）",
+            ExportFormat::ProRes => "ProRes（.mov）",
+        }
+    }
+
+    // ファイルの拡張子
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Mp4H264 | ExportFormat::Mp4Av1 | ExportFormat::Mp4Vp9 => "mp4",
+            ExportFormat::Gif => "gif",
+            ExportFormat::Webp => "webp",
+            ExportFormat::Hap | ExportFormat::ProRes => "mov",
+        }
+    }
+
+    // 映像ビットレートを選べる形式か（MP4 だけ）
+    pub fn has_bitrate(self) -> bool {
+        matches!(self, ExportFormat::Mp4H264 | ExportFormat::Mp4Av1 | ExportFormat::Mp4Vp9)
+    }
+
+    // ハードウェアエンコードできる形式か（ffmpeg のエンコーダ名の頭。None = できない）
+    pub fn hw_prefix(self) -> Option<&'static str> {
+        match self {
+            ExportFormat::Mp4H264 => Some("h264_"),
+            ExportFormat::Mp4Av1 => Some("av1_"),
+            _ => None,
+        }
+    }
+
+    // アニメ画像（コマ数と横幅を選ぶ）か
+    pub fn is_animated_image(self) -> bool {
+        matches!(self, ExportFormat::Gif | ExportFormat::Webp)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HapVariant {
+    #[default]
+    Hap,  // 軽い
+    HapQ, // 画質が良い（ファイルは大きい）
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportSettings {
+    pub format: ExportFormat,
+    pub bitrate_auto: bool, // true = 画質で決める（CRF）、false = bitrate_kbps に固定
+    pub bitrate_kbps: u32,
+    pub hardware: bool,     // GPU のエンコーダを使う（H.264 / AV1。見つかった時だけ）
+    pub anim_fps: u32,      // GIF / WebP のコマ数（1秒に何枚）
+    pub anim_width: u32,    // GIF / WebP の横幅（0 = 録画と同じ）
+    pub webp_quality: u32,  // WebP の画質 0〜100
+    pub hap: HapVariant,
+    pub prores_profile: u8, // 0 Proxy / 1 LT / 2 Standard / 3 HQ
+    pub extra_args: String, // 追加の ffmpeg コマンド（出力ファイルの直前に入る）
+    pub record_fps: u32,    // 録画のコマ数（1秒に何枚）
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        Self {
+            format: ExportFormat::Mp4H264,
+            bitrate_auto: true,
+            bitrate_kbps: 20_000,
+            hardware: false,
+            anim_fps: 15,
+            anim_width: 640,
+            webp_quality: 75,
+            hap: HapVariant::Hap,
+            prores_profile: 3,
+            extra_args: String::new(),
+            record_fps: 30,
+        }
+    }
+}
+
+pub const PRORES_PROFILES: [&str; 4] = ["Proxy", "LT", "Standard", "HQ"];
+pub const RECORD_FPS_CHOICES: [u32; 4] = [24, 25, 30, 60];
 
 // [FX]（シェーダー）を描く解像度の選択肢（縦のピクセル数）。重いシェーダーは下げると軽くなる
 //   （縦が半分で約4倍速い。描いた後で出力の大きさに引き伸ばす）
