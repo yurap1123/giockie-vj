@@ -318,7 +318,15 @@ MIDI（src/function/midi.rs ＋ app.rs）
         ボタン（押した瞬間に1回）：TrackMute / TrackSolo（反転）、Slot { deck, track, slot }（そのブロックを再生）、
                                   Scene(左から何番目)（シーンタブを押したのと同じ。Standby → もう一度で切り替え）、Tap、
                                   MasterEffectOn { slot }（ON/OFF 反転）
-    毎フレーム handle_midi() → apply_mods() の順。Mod がアサインされている所は Mod が勝つ
+    毎フレーム handle_midi(今の時刻) → apply_mods_except() の順。Mod がアサインされている所も MIDI が勝つ：
+      MIDI で動かしたら GiockieTestApp.midi_hold: HashMap<ModTarget, midi::MidiHold> に入れ、
+      「離した」と見なすまで Project::apply_mods_except がそこに書かない。離したらパッと Mod の値に戻す（なめらかにはしない）
+      離した判定（midi::MidiHold::until）：つまみには離した知らせが無いので、メッセージの間隔で決める
+        最後の MIDI から「届く間隔（なめらかにした値）× 3」何も来なければ離した。ただし 0.12〜0.5 秒の間に収める
+        （普通に動かせば手を止めて約 0.12 秒で戻る。ゆっくり回して間隔が 100ms なら約 0.3 秒）
+        時刻は ui の time（MIDI に時刻が付いていないので、同じフレームに届いた分は間隔に入れない）
+      Mod がアサインされている所（Project::is_mod_assigned）はソフトテイクオーバーを待たずにつまみの位置へすぐ合わせる
+      （Mod で値が動き続けるので、待つといつまでもつかめない）
     ソフトテイクオーバー（値で動かすもの・CC のとき）：midi::soft_takeover(今の値, つまみの位置, 1つ前の位置, 前回書いた値)
       今の値は Project::target_value（None = 値が無い → すぐ動かす）
       GiockieTestApp.midi_values: つまみの1つ前の位置 / midi_sent: MidiTarget ごとに MIDI で最後に書いた値　保存×

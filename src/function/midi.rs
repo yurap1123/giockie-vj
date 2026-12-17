@@ -65,6 +65,41 @@ pub fn soft_takeover(current: Option<f32>, value: f32, prev: Option<f32>, sent: 
     (value - cur).abs() <= PICKUP_RANGE || prev.is_some_and(|p| (p - cur) * (value - cur) <= 0.0)
 }
 
+// Mod がアサインされている所を MIDI で動かしている間（MIDI を Mod より優先する）
+//   つまみ・フェーダーには「離した」知らせが無いので、メッセージの間隔から判断する：
+//   動かしている間は数十 ms ごとに届くので、直近の間隔の HOLD_GAP_FACTOR 倍のあいだ何も来なければ「離した」
+//   → その時点でパッと Mod に戻す
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MidiHold {
+    last: f64,     // 最後に届いた時刻（秒）
+    interval: f64, // 届く間隔（なめらかにした値。秒）
+}
+
+pub const HOLD_GAP_FACTOR: f64 = 3.0;
+pub const HOLD_MIN_SEC: f64 = 0.12; // これより早くは戻さない（1フレームずつ届く機種でも途切れないように）
+pub const HOLD_MAX_SEC: f64 = 0.5; // ゆっくり回して間隔が空いても、これ以上は待たない
+const HOLD_FIRST_INTERVAL: f64 = 0.03; // 1回目（まだ間隔が分からない時）の間隔
+
+impl MidiHold {
+    pub fn new(now: f64) -> Self {
+        Self { last: now, interval: HOLD_FIRST_INTERVAL }
+    }
+
+    // また届いた。同じフレームに届いた分（間隔 0）は間隔の計算に入れない
+    pub fn touch(&mut self, now: f64) {
+        let gap = now - self.last;
+        if gap > 0.0 {
+            self.interval = if gap > HOLD_MAX_SEC { HOLD_FIRST_INTERVAL } else { self.interval * 0.5 + gap * 0.5 };
+            self.last = now;
+        }
+    }
+
+    // この時刻まで Mod を止める（過ぎたら離したと見なして Mod に戻す）
+    pub fn until(&self) -> f64 {
+        self.last + (self.interval * HOLD_GAP_FACTOR).clamp(HOLD_MIN_SEC, HOLD_MAX_SEC)
+    }
+}
+
 // 今つながっている MIDI 入力デバイスの名前一覧（重いので毎フレームは呼ばない）
 pub fn list_input_ports() -> Vec<String> {
     let Ok(input) = MidiInput::new(CLIENT_NAME) else {
@@ -164,6 +199,39 @@ impl MidiEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 離したかどうか：動かしている間は Mod を止め、間隔の 3 倍（0.12〜0.5 秒）来なければ戻す
+    #[test]
+    fn midi_hold_releases_after_gap() {
+        // 1回だけ（間隔不明）→ 0.12 秒
+        let h = MidiHold::new(10.0);
+        assert!((h.until() - 10.12).abs() < 1e-9);
+        // 20ms ごとに動かし続ける → 最後から 0.12 秒（20ms×3 は最短より短い）
+        let mut h = MidiHold::new(0.0);
+        for i in 1..=20 {
+            h.touch(i as f64 * 0.02);
+        }
+        assert!((h.until() - (0.4 + HOLD_MIN_SEC)).abs() < 1e-6);
+        // 同じフレームに何個届いても間隔は縮まない
+        h.touch(0.4);
+        h.touch(0.4);
+        assert!((h.until() - (0.4 + HOLD_MIN_SEC)).abs() < 1e-6);
+        // ゆっくり（100ms ごと）回す → 間隔の 3 倍 = 約 0.3 秒待つ
+        let mut h = MidiHold::new(0.0);
+        for i in 1..=20 {
+            h.touch(i as f64 * 0.1);
+        }
+        assert!((h.until() - 2.3).abs() < 0.01, "{}", h.until());
+        // とてもゆっくり（0.4 秒ごと）→ 最長 0.5 秒
+        let mut h = MidiHold::new(0.0);
+        for i in 1..=10 {
+            h.touch(i as f64 * 0.4);
+        }
+        assert!((h.until() - (4.0 + HOLD_MAX_SEC)).abs() < 1e-6);
+        // 長く空いてからまた触った → 1回目と同じ扱い
+        h.touch(10.0);
+        assert!((h.until() - 10.12).abs() < 1e-9);
+    }
 
     #[test]
     fn parse_cc_and_notes() {

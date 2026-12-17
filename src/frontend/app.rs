@@ -85,6 +85,8 @@ pub struct GiockieTestApp {
     pub midi_last: Option<String>,            // 最後に届いた MIDI（確認用の表示）
     pub midi_values: HashMap<MidiSource, f32>, // つまみの1つ前の位置（ソフトテイクオーバー用）
     pub midi_sent: HashMap<MidiTarget, f32>, // MIDI で最後に書き込んだ値（今の値がこれのまま = つかんだまま）
+    // Mod がアサインされている所を MIDI で動かしている間は Mod が書かない（離したと見なしたらパッと Mod に戻す。midi::MidiHold）
+    pub midi_hold: HashMap<ModTarget, crate::function::midi::MidiHold>,
     // ---- Ableton Link ----
     pub link: LinkEngine,
     pub link_status: Option<LinkStatus>, // このフレームの Link の状態（オフなら None）
@@ -269,6 +271,7 @@ impl Default for GiockieTestApp {
             midi_last: None,
             midi_values: HashMap::new(),
             midi_sent: HashMap::new(),
+            midi_hold: HashMap::new(),
             link: LinkEngine::default(),
             link_status: None,
             link_bpm: None,
@@ -1566,8 +1569,10 @@ impl GiockieTestApp {
         }
     }
 
-    // 届いた MIDI を処理する（毎フレーム、Mod より先に呼ぶ。Mod がアサインされている所は Mod が勝つ）
-    fn handle_midi(&mut self) {
+    // 届いた MIDI を処理する（毎フレーム、Mod より先に呼ぶ）
+    //   Mod がアサインされている所も MIDI が勝つ：動かしている間は Mod が書かない（midi_hold。離したらパッと戻す）
+    //   now … 今の時刻（ui の time。秒）
+    fn handle_midi(&mut self, now: f64) {
         for ev in self.midi.poll() {
             // ボタンの「押した瞬間」（押しっぱなし・離した時は動かさない）
             let was_on = self
@@ -1612,7 +1617,7 @@ impl GiockieTestApp {
                 .map(|b| b.target)
                 .collect();
             for t in targets {
-                self.apply_midi(t, &ev, pressed, prev_value);
+                self.apply_midi(t, &ev, pressed, prev_value, now);
             }
         }
     }
@@ -1625,6 +1630,7 @@ impl GiockieTestApp {
         ev: &MidiEvent,
         pressed: bool,
         prev_value: Option<f32>,
+        now: f64,
     ) {
         let idx = self.active_index();
         let locked = |p: &Project, deck: DeckSide, track: u8| {
@@ -1642,9 +1648,18 @@ impl GiockieTestApp {
                 {
                     return;
                 }
+                // Mod が動かしている所は、つまみの位置にすぐ合わせる（ソフトテイクオーバーを待つと、
+                //   Mod で値が動き続けるのでいつまでもつかめない）。その後しばらく Mod を止める
+                let mod_driven = self.project.is_mod_assigned(m);
                 let cur = self.project.target_value(idx, m);
-                if !self.takeover(target, cur, ev, prev_value) {
+                if !mod_driven && !self.takeover(target, cur, ev, prev_value) {
                     return;
+                }
+                if mod_driven {
+                    self.midi_hold
+                        .entry(m)
+                        .and_modify(|h| h.touch(now))
+                        .or_insert_with(|| crate::function::midi::MidiHold::new(now));
                 }
                 self.project.set_target_value(idx, m, ev.value);
                 if let Some(v) = self.project.target_value(idx, m) {
@@ -3846,9 +3861,15 @@ impl eframe::App for GiockieTestApp {
         };
         // Mod の値をアサイン先に書き込む（UI と合成の両方がこの値を使う）
         let (beat, time) = (self.beat, ctx.input(|i| i.time) as f32);
-        self.handle_midi(); // MIDI → 割り当て先（Mod より先。Mod がアサインされている所は Mod が勝つ）
-        self.project
-            .apply_mods(|m| crate::function::clock::mod_value(m, &beat, time));
+        // MIDI → 割り当て先。Mod がアサインされている所を MIDI で動かしたら、しばらく Mod は書かない（MIDI が勝つ）
+        let now = ctx.input(|i| i.time);
+        self.handle_midi(now);
+        self.midi_hold.retain(|_, h| h.until() > now); // 離したもの → この下から Mod がまた書く
+        let held = &self.midi_hold;
+        self.project.apply_mods_except(
+            |m| crate::function::clock::mod_value(m, &beat, time),
+            |t| held.contains_key(&t),
+        );
         self.mod_spots.clear();
         self.midi_spots.clear();
         self.poll_standby();

@@ -1121,6 +1121,12 @@ impl Project {
     // 各 Mod の値（0.0〜1.0）を Active シーンとマスターに書き込む（毎フレーム、合成の前に呼ぶ）
     //   mod_value … Mod 1つの今の値を返す関数（LFO の計算は clock.rs）
     pub fn apply_mods(&mut self, mod_value: impl Fn(&ModData) -> f32) {
+        self.apply_mods_except(mod_value, |_| false);
+    }
+
+    // apply_mods と同じだが、skip が true のアサイン先には書き込まない
+    //   （MIDI で動かしている所。MIDI を Mod より優先する。app.rs の midi_hold）
+    pub fn apply_mods_except(&mut self, mod_value: impl Fn(&ModData) -> f32, skip: impl Fn(ModTarget) -> bool) {
         let idx = self
             .scenes
             .iter()
@@ -1134,8 +1140,15 @@ impl Project {
             .flat_map(|(m, v)| m.assigns.iter().map(move |a| (*a, v)))
             .collect();
         for (a, v) in assigns {
-            self.set_target_value(idx, a.target, a.map(v));
+            if !skip(a.target) {
+                self.set_target_value(idx, a.target, a.map(v));
+            }
         }
+    }
+
+    // どれかの Mod がアサインしている所か（MIDI を Mod より優先する時に使う）
+    pub fn is_mod_assigned(&self, target: ModTarget) -> bool {
+        self.mods.iter().any(|m| m.assigns.iter().any(|a| a.target == target))
     }
 
     // アサイン先の今の値（0.0〜1.0）。MIDI のソフトテイクオーバーで使う
@@ -1456,6 +1469,19 @@ mod tests {
         assert!((p.master_opacity - 0.5).abs() < 1e-6);
         assert!((s.deck_b.tracks[2].opacity - 0.4).abs() < 1e-6);
         assert_eq!(p.master_effects[1].knob, 128);
+
+        // MIDI で動かしている所（skip）には Mod は書かない。ほかの所はいつもどおり
+        assert!(p.is_mod_assigned(ModTarget::Crossfader) && !p.is_mod_assigned(ModTarget::MasterEffect { slot: 0 }));
+        p.scenes[0].crossfader = 10;
+        p.apply_mods_except(
+            |m| match m.kind {
+                ModKind::Manual { value } => value,
+                _ => 0.0,
+            },
+            |t| t == ModTarget::Crossfader,
+        );
+        assert_eq!(p.scenes[0].crossfader, 10, "MIDI の値のまま");
+        assert!((p.master_opacity - 0.5).abs() < 1e-6);
     }
 
     // トラックエフェクトのパラメーター・MIX に Mod / MIDI から書き込める。消す・替えるとアサイン先が付いていく
