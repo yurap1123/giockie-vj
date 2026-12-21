@@ -1,6 +1,6 @@
 [package]
 name = "giockie-test"
-version = "0.1.0"
+version = "0.5.1-alpha"
 edition = "2024"
 license = "GPL-3.0-or-later" # Ableton Link（ableton-link-rs, GPL-3.0）を使うため。全文はルートの LICENSE
 publish = false # crates.io には出さない（THIRD-PARTY-LICENSES.txt に自分自身を載せない目印にもなる。about.toml）

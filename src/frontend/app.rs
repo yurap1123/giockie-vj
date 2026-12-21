@@ -3929,7 +3929,7 @@ impl eframe::App for GiockieTestApp {
         self.beat = match self.link_status {
             Some(st) => self
                 .clock
-                .follow_link(self.project.bpm, st.beat, st.phase),
+                .follow_link(self.project.bpm, st.beat, st.phase, self.settings.link_quantum),
             None => self.clock.update(self.project.bpm, dt),
         };
         // Mod の値をアサイン先に書き込む（UI と合成の両方がこの値を使う）

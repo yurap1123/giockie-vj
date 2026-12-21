@@ -92,12 +92,14 @@ impl ClockEngine {
     // Ableton Link 中は update の代わりにこれを呼ぶ（拍の位置は Link のセッションに合わせる）
     //   beat = セッションの拍の位置、phase = 小節の中の位置（0〜4。[1]〜[4] のランプ）
     //   通算拍数も Link に合わせておくので、Link をオフにしてもそこから続けて進む
-    pub fn follow_link(&mut self, bpm: f32, beat: f64, phase: f64) -> BeatClock {
+    //   quantum が 4 未満（1・2）だと phase は 0〜1・0〜2 にしかならないので、ランプは通算拍数で 1〜4 を回す
+    pub fn follow_link(&mut self, bpm: f32, beat: f64, phase: f64, quantum: f64) -> BeatClock {
         let prev = self.total_beats.floor();
         self.total_beats = beat;
+        let lamp = if quantum < 4.0 { beat.floor().rem_euclid(4.0) } else { phase.floor().max(0.0) };
         BeatClock {
             bpm,
-            beat: (phase.floor().max(0.0) as u64 % 4) as u8,
+            beat: (lamp as u64 % 4) as u8,
             phase: beat.rem_euclid(1.0) as f32,
             total_beats: beat,
             beat_changed: beat.floor() != prev,
@@ -306,6 +308,19 @@ mod tests {
         assert!(near(at(0.25 + 0.01, 0.5), 1.0));
         assert!(near(at(0.25 + 0.7 * 0.375, 0.5), 0.0)); // 4→10 の間の 70%（PW 50% の外）
         assert!(near(at(0.25 + 0.7 * 0.375, 1.0), 1.0)); // PW 100% なら次の音まで 1
+    }
+
+    // Link：quantum 4 は小節の中の位置で、quantum 1・2 でも通算拍数でランプが 1〜4 を回る
+    #[test]
+    fn follow_link_lamp() {
+        let mut c = ClockEngine::new();
+        assert_eq!(c.follow_link(120.0, 9.5, 2.5, 4.0).beat, 2); // 3拍目
+        let lamps: Vec<u8> = [0.2, 1.2, 2.2, 3.2, 4.2]
+            .iter()
+            .map(|&b| c.follow_link(120.0, b, b % 1.0, 1.0).beat)
+            .collect();
+        assert_eq!(lamps, vec![0, 1, 2, 3, 0]);
+        assert_eq!(c.follow_link(120.0, 7.5, 1.5, 2.0).beat, 3);
     }
 
     // 秒の列で tap して、最後に返った BPM
