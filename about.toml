@@ -1,0 +1,36 @@
+# THIRD-PARTY-LICENSES.txt を作るための cargo-about の設定
+#   作り直し方：cargo about generate --workspace about.hbs -o THIRD-PARTY-LICENSES.txt
+#   （cargo-about が無ければ：cargo install cargo-about --locked --features cli）
+# 依存を足してエラー（ライセンスが accepted に無い）が出たら、GPL-3.0 と一緒に使えるか確かめてから下に足す
+
+# 配るのは Windows 版だけなので、Windows で使うライブラリだけを載せる
+targets = ["x86_64-pc-windows-msvc"]
+
+# 使ってよいライセンス（すべて GPL-3.0 と一緒に使えるもの）
+accepted = [
+    "GPL-3.0",
+    "GPL-3.0-or-later",
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "Unlicense",
+    "CC0-1.0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "CDLA-Permissive-2.0",
+    "LGPL-2.1-or-later",
+    "GPL-2.0",
+]
+
+# 自分たちのソフト（giockie-test。Cargo.toml で publish = false）は LICENSE に全文があるので一覧には載せない
+private = { ignore = true }
+ignore-dev-dependencies = true
+ignore-build-dependencies = false
