@@ -298,6 +298,18 @@ impl PlayManager {
     }
 }
 
+// 捨てる時：全部のプレイヤーに先に「止まれ」を出してから、1つずつ終わるのを待つ
+//   （1つずつ止めて待つと、待ち時間がトラックの数だけ積み重なる）
+impl Drop for PlayManager {
+    fn drop(&mut self) {
+        for (_, player) in self.players.values() {
+            if let Some(flag) = &player.stop_flag {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 // Standby の裏読み込みの結果通知（S 点滅 → 点灯 に使う）
 pub enum StandbyResult {
     Ready {

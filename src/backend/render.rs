@@ -127,6 +127,7 @@ pub struct VjRenderer {
     shaders: HashMap<AssetId, ShaderSlot>,    // [FX]。素材パレットに入った順に1フレーム1本ずつ前もって作る
     shader_errors: Vec<(AssetId, String)>,    // 作れなかったシェーダー（まだ UI に渡していないもの）
     shader_cost: HashMap<AssetId, f32>,       // 測った重さ（1画素あたりのミリ秒）。自動で解像度を決めるのに使う
+    eager_shaders: bool, // 素材パレットの [FX] を前もって全部作るか（出力用 true。プレビュー用は使う物だけ作るので false）
 
     black: GpuTexture, // 1×1 の黒（最後に敷く土台）
     tracks: HashMap<(DeckSide, usize), TrackTex>,
@@ -179,6 +180,7 @@ impl VjRenderer {
             shaders: HashMap::new(),
             shader_errors: Vec::new(),
             shader_cost: HashMap::new(),
+            eager_shaders: true,
             black,
             tracks: HashMap::new(),
             decks,
@@ -221,6 +223,27 @@ impl VjRenderer {
             .into_iter()
             .map(|((s, t), v)| if s == side { ((s, moved_index(t, from, to)), v) } else { ((s, t), v) })
             .collect();
+    }
+
+    // 同じ GPU で、別の大きさの合成器を作る（Standby の A出力・B出力モニター用の小さいプレビュー）
+    //   シェーダー・エフェクト・動画テクスチャは別に持つ（出力の合成とは混ざらない）
+    pub fn new_preview(&self, width: u32, height: u32) -> VjRenderer {
+        let mut r = VjRenderer::new(&self.state, width, height);
+        r.eager_shaders = false; // [FX] はそのシーンで使う物だけ作る
+        r
+    }
+
+    // Standby のシーンで使うトラックエフェクトのうち、まだ作っていないものを1フレーム1つ作る
+    //   （作るのはシェーダーのコンパイルで重いので、切り替えた瞬間にまとめて作ると止まる）
+    pub fn prewarm_effects(&mut self, scene: &SceneData) {
+        let missing = [DeckSide::A, DeckSide::B]
+            .into_iter()
+            .flat_map(|side| scene.deck(side).tracks.iter())
+            .flat_map(|t| t.effects.iter().map(|e| e.kind))
+            .find(|k| !self.effects.contains_key(k));
+        if let Some(kind) = missing {
+            self.effects.insert(kind, EffectPass::for_effect(&self.state.device, kind));
+        }
     }
 
     // 別のプロジェクトを開いた時に呼ぶ（素材の番号が振り直されるので、作ったシェーダーと絵を捨てる）
@@ -291,7 +314,9 @@ impl VjRenderer {
 
         // [FX]：素材パレットに入っていてまだ作っていないシェーダーを、1フレーム1本ずつ前もって作る
         //   （ブロックを押した瞬間に作ると、そのフレームだけ止まるため）
-        if let Some(a) = input.assets.iter().find(|a| a.kind == AssetKind::Shader && !self.shaders.contains_key(&a.id)) {
+        if self.eager_shaders
+            && let Some(a) = input.assets.iter().find(|a| a.kind == AssetKind::Shader && !self.shaders.contains_key(&a.id))
+        {
             self.prepare_shader(a, input.workspace);
         }
         // [FX] のトラック：描き先のテクスチャを用意（描くのは②で重ねる直前）

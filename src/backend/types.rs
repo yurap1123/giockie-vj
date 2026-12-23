@@ -269,7 +269,11 @@ pub struct Project {
     pub master_opacity: f32,    // マスターアウトの Opacity 0.0〜1.0
     pub bpm: f32,               // BPM の数値だけ保存
     #[serde(default)]
-    pub mods: Vec<ModData>, // mod パネルの Mod1, Mod2 …（タブの順）
+    pub mods: Vec<ModData>, // mod パネルの Mod1, Mod2 …（タブの順）。シーンごとの時は Active シーンの分（作業中の本物）
+    // Mod（LFO）とアサインをシーンごとに持つか（設定 → プロジェクト）。false = 全シーン共通
+    //   true の時：切り替えると mods を前のシーンの SceneData.mods にしまい、次のシーンの分を出す（switch_active_scene）
+    #[serde(default)]
+    pub mods_per_scene: bool,
     pub assets: Vec<AssetData>, // 素材パレット
     pub master_effects: Vec<MasterEffect>, // スロット順に並ぶ
 }
@@ -283,6 +287,10 @@ pub struct SceneData {
     pub crossfader: u8,     // A/B スライダー（0 = A 全開, 255 = B 全開）
     pub deck_a: DeckData,
     pub deck_b: DeckData,
+    // このシーンの Mod（Project.mods_per_scene が true の時だけ使う）
+    //   Active シーンの分は Project.mods が本物で、ここは切り替え・保存の時に書き戻す
+    #[serde(default)]
+    pub mods: Vec<ModData>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -998,6 +1006,7 @@ impl Default for Project {
             master_opacity: 1.0,
             bpm: 120.0,
             mods: vec![ModData::new_manual(ModId(1))], // 最初から Mod1 が1つある
+            mods_per_scene: false,
             assets: Vec::new(),
             // 最初は組み込みプリセット8種を1スロットずつ並べておく
             master_effects: EffectPreset::builtins()
@@ -1018,6 +1027,7 @@ impl SceneData {
             crossfader: 128, // 中央
             deck_a: DeckData::default(),
             deck_b: DeckData::default(),
+            mods: Vec::new(),
         }
     }
 }
@@ -1082,31 +1092,96 @@ impl DeckData {
     }
 }
 
+// Mod の並び（mods）のうち、トラックを並べ替えた Deck へのアサイン先を付け替える
+fn remap_track_assigns(mods: &mut [ModData], side: DeckSide, from: usize, to: usize) {
+    for a in mods.iter_mut().flat_map(|m| m.assigns.iter_mut()) {
+        match &mut a.target {
+            ModTarget::TrackOpacity { deck, track }
+            | ModTarget::TrackBlock { deck, track }
+            | ModTarget::TrackEffect { deck, track, .. }
+                if *deck == side =>
+            {
+                *track = moved_index(*track as usize, from, to) as u8;
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Project {
-    // Active シーンのトラックを並べ替えて、Mod のアサイン先（トラック番号）も一緒に付け替える
+    fn active_idx(&self) -> usize {
+        self.scenes.iter().position(|s| s.id == self.active_scene).unwrap_or(0)
+    }
+
+    // Mod をシーンごとにする／全シーン共通に戻す（設定 → プロジェクト）
+    //   オン：今の Mod を全シーンに写す（どのシーンも今と同じところから始まる）
+    //   オフ：今の Active シーンの Mod を全シーン共通にする（ほかのシーンの分は捨てる）
+    pub fn set_mods_per_scene(&mut self, on: bool) {
+        if on == self.mods_per_scene {
+            return;
+        }
+        self.mods_per_scene = on;
+        for s in &mut self.scenes {
+            s.mods = if on { self.mods.clone() } else { Vec::new() };
+        }
+    }
+
+    // シーンごとの時、作業中の Mod（self.mods）を Active シーンの SceneData.mods に書き戻す（保存の前に呼ぶ）
+    pub fn store_active_mods(&mut self) {
+        if self.mods_per_scene {
+            let i = self.active_idx();
+            self.scenes[i].mods = self.mods.clone();
+        }
+    }
+
+    // Active シーンを切り替える。シーンごとの時は Mod も入れ替える（前のシーンの分はしまう）
+    pub fn switch_active_scene(&mut self, id: SceneId) {
+        if id == self.active_scene || !self.scenes.iter().any(|s| s.id == id) {
+            return;
+        }
+        self.store_active_mods();
+        self.active_scene = id;
+        if self.mods_per_scene {
+            let i = self.active_idx();
+            self.mods = self.scenes[i].mods.clone();
+        }
+    }
+
+    // そのシーンのトラックを並べ替えて、Mod のアサイン先（トラック番号）も一緒に付け替える
+    //   付け替える Mod：Active のシーン → 作業中の mods。シーンごとで Active 以外 → そのシーンの分。
+    //   全シーン共通で Active 以外 → 付け替えない（共通の Mod は Active のトラックを指しているため）
     pub fn move_track(&mut self, scene_idx: usize, side: DeckSide, from: usize, to: usize) {
         if from == to {
             return;
         }
         self.scenes[scene_idx].deck_mut(side).move_track(from, to);
-        for a in self.mods.iter_mut().flat_map(|m| m.assigns.iter_mut()) {
-            match &mut a.target {
-                ModTarget::TrackOpacity { deck, track }
-                | ModTarget::TrackBlock { deck, track }
-                | ModTarget::TrackEffect { deck, track, .. }
-                    if *deck == side =>
-                {
-                    *track = moved_index(*track as usize, from, to) as u8;
-                }
-                _ => {}
-            }
+        if let Some(mods) = self.scene_mods_mut(scene_idx) {
+            remap_track_assigns(mods, side, from, to);
         }
     }
 
-    // マスターエフェクトの i 番と j 番を入れ替える（Mod のアサイン先も付け替える）
+    // そのシーンのトラックを指している Mod の並び（トラック・トラックエフェクトを変えた時に付け替える物）
+    //   Active → 作業中の mods。シーンごとで Active 以外 → そのシーンの分。
+    //   全シーン共通で Active 以外 → None（共通の Mod は Active のトラックを指しているので触らない）
+    fn scene_mods_mut(&mut self, scene_idx: usize) -> Option<&mut Vec<ModData>> {
+        if scene_idx == self.active_idx() {
+            Some(&mut self.mods)
+        } else if self.mods_per_scene {
+            self.scenes.get_mut(scene_idx).map(|s| &mut s.mods)
+        } else {
+            None
+        }
+    }
+
+    // 全部の Mod の並び（作業中 ＋ シーンごとにしまってある分）。マスターエフェクトのように全シーン共通の物を付け替える時に使う
+    fn all_mods_mut(&mut self) -> impl Iterator<Item = &mut ModData> {
+        self.mods.iter_mut().chain(self.scenes.iter_mut().flat_map(|s| s.mods.iter_mut()))
+    }
+
+    // マスターエフェクトの i 番と j 番を入れ替える（Mod のアサイン先も付け替える。シーンごとの分も全部）
     pub fn swap_master_effects(&mut self, i: usize, j: usize) {
         self.master_effects.swap(i, j);
-        for a in self.mods.iter_mut().flat_map(|m| m.assigns.iter_mut()) {
+        for a in self.all_mods_mut().flat_map(|m| m.assigns.iter_mut()) {
             if let ModTarget::MasterEffect { slot } = &mut a.target {
                 if *slot as usize == i {
                     *slot = j as u8;
@@ -1120,7 +1195,7 @@ impl Project {
     // マスターエフェクトの i 番を消す（そこへのアサインは外し、後ろの番号は1つ詰める）
     pub fn remove_master_effect(&mut self, i: usize) {
         self.master_effects.remove(i);
-        for m in &mut self.mods {
+        for m in self.all_mods_mut() {
             m.assigns
                 .retain(|a| a.target != ModTarget::MasterEffect { slot: i as u8 });
             for a in &mut m.assigns {
@@ -1239,7 +1314,7 @@ impl Project {
             return;
         }
         t.effects.remove(slot);
-        for m in &mut self.mods {
+        for m in self.scene_mods_mut(scene_idx).into_iter().flatten() {
             m.assigns.retain(|a| {
                 !matches!(a.target, ModTarget::TrackEffect { deck, track: tr, slot: s, .. }
                     if deck == side && tr as usize == track && s as usize == slot)
@@ -1275,7 +1350,7 @@ impl Project {
             matches!(t, ModTarget::TrackEffect { deck, track: tr, slot: s, .. }
                 if *deck == side && *tr as usize == track && *s as usize == slot)
         };
-        for m in &mut self.mods {
+        for m in self.scene_mods_mut(scene_idx).into_iter().flatten() {
             m.assigns.retain(|a| match a.target {
                 ModTarget::TrackEffect { knob, .. } if on_slot(&a.target) => knob as usize == old_mix,
                 _ => true,
@@ -1530,6 +1605,46 @@ mod tests {
         let mono = &p.scenes[0].deck_a.tracks[2].effects[0];
         assert_eq!((mono.kind, mono.mix, mono.params.len()), (EffectKind::Monochrome, 128, 1));
         assert_eq!(p.mods[0].assigns.iter().map(|a| a.target).collect::<Vec<_>>(), vec![fx(0, 1)]);
+    }
+
+    // Mod をシーンごとにする：オンで全シーンに写る → 切り替えるとそのシーンの Mod に入れ替わる → 戻すと元の Mod
+    #[test]
+    fn mods_per_scene_switch() {
+        let mut p = Project::default();
+        p.scenes.push(SceneData::new(SceneId(2), "シーン2"));
+        let op = |track| ModTarget::TrackOpacity { deck: DeckSide::A, track };
+        p.mods[0].add_assign(op(0));
+
+        // 共通（オフ）：切り替えても同じ Mod のまま
+        p.switch_active_scene(SceneId(2));
+        assert_eq!(p.mods[0].assigns[0].target, op(0));
+        p.switch_active_scene(SceneId(1));
+
+        // オン：全シーンに今の Mod が写る
+        p.set_mods_per_scene(true);
+        assert_eq!(p.scenes[1].mods[0].assigns[0].target, op(0));
+        // シーン1 で足したアサインは、シーン2 に切り替えると出てこない
+        p.mods[0].add_assign(op(1));
+        p.switch_active_scene(SceneId(2));
+        assert_eq!(p.mods[0].assigns.len(), 1);
+        // シーン1 に戻すと、足したアサインが戻ってくる（切り替えの時にしまってある）
+        p.switch_active_scene(SceneId(1));
+        assert_eq!(p.mods[0].assigns.len(), 2);
+
+        // 保存の前：作業中の Mod がシーン1 に書き戻される
+        p.mods[0].add_assign(op(2));
+        p.store_active_mods();
+        assert_eq!(p.scenes[0].mods[0].assigns.len(), 3);
+
+        // Active でないシーンのトラックを並べ替えると、そのシーンの Mod だけ付け替わる
+        p.move_track(1, DeckSide::A, 0, 3);
+        assert_eq!(p.scenes[1].mods[0].assigns[0].target, op(3));
+        assert_eq!(p.mods[0].assigns[0].target, op(0)); // シーン1（作業中）はそのまま
+
+        // オフ：出力中のシーン（1）の Mod が共通になり、シーンごとの分は消える
+        p.set_mods_per_scene(false);
+        assert_eq!(p.mods[0].assigns.len(), 3);
+        assert!(p.scenes.iter().all(|s| s.mods.is_empty()));
     }
 
     // マスターエフェクトを並べ替え・削除すると、アサイン先の番号も付いていく

@@ -100,6 +100,12 @@ pub struct GiockieTestApp {
     pub beat: BeatClock,
     pub play: PlayManager,                 // Active シーンのプレイヤー群
     pub standby_play: Option<PlayManager>, // Standby で先読み済みのプレイヤー群（S 点灯中だけ Some）
+    pub view_scene: Option<SceneId>,       // A/B に出しているシーン（None = Active と同じ）。出力は Active のまま
+    pub pending_switch: Option<SceneId>,   // ダブルクリックしたが読み込み中 → 読み込めたら切り替える
+    // Standby を A/B に出している時の A出力・B出力モニター（小さい解像度・1秒10枚。update_preview）
+    pub preview: Option<VjRenderer>,       // 初めて要る時に作る
+    pub preview_outputs: RenderOutputs,    // 出していない時は空
+    pub preview_last: f64,                 // 最後に合成した時刻（秒）
     pub settings: AppSettings,             // 環境設定（起動時に settings.json から読む）
     pub settings_open: bool,               // 設定ウィンドウを開いているか
     pub settings_tab: SettingsTab,         // 設定ウィンドウのどのタブを見ているか
@@ -247,6 +253,7 @@ pub enum SettingsTab {
     Link,          // Ableton Link / Pioneer Beat Link（PCごと。環境設定に保存）
     Midi,          // MIDI マッピング（PCごと。環境設定に保存）
     MasterEffects, // マスターエフェクト（プロジェクト設定）
+    Project,       // プロジェクト設定（Mod をシーンごとにするか など。プロジェクトに保存）
 }
 
 // 画面右下に出すお知らせ
@@ -288,6 +295,11 @@ impl Default for GiockieTestApp {
             beat: BeatClock::default(),
             play: PlayManager::new(),
             standby_play: None,
+            view_scene: None,
+            pending_switch: None,
+            preview: None,
+            preview_outputs: RenderOutputs::default(),
+            preview_last: f64::NEG_INFINITY,
             settings: crate::backend::settings::load(),
             settings_open: false,
             settings_tab: SettingsTab::Environment,
@@ -977,6 +989,13 @@ fn opacity_bar(ui: &mut egui::Ui, value: &mut f32, width: f32, height: f32) -> e
     resp.on_hover_text(format!("Opacity {:.0}%", v * 100.0))
 }
 
+// プレイヤー群を別スレッドで捨てる（Drop は ffmpeg の終了を待つので、画面のスレッドでやると切り替えの瞬間に止まる）
+fn drop_in_background(play: Option<PlayManager>) {
+    if let Some(p) = play {
+        std::thread::spawn(move || drop(p));
+    }
+}
+
 impl GiockieTestApp {
     fn active_index(&self) -> usize {
         self.project
@@ -988,6 +1007,34 @@ impl GiockieTestApp {
 
     fn active_scene(&self) -> &SceneData {
         &self.project.scenes[self.active_index()]
+    }
+
+    // A/B（Deck・クロスフェーダー・素材セッティング・エフェクト）に出しているシーン
+    //   クリックしたシーン（Standby）を出して編集できる。出力・MIDI・Mod は Active のまま
+    fn view_index(&self) -> usize {
+        self.view_scene
+            .and_then(|id| self.project.scenes.iter().position(|s| s.id == id))
+            .unwrap_or_else(|| self.active_index())
+    }
+
+    // mod パネル・Listen は A/B に出しているシーンの Mod を編集する（シーンの編集画面なので）
+    //   Mod がシーンごとで Standby を出している時だけ、その間 project.mods とそのシーンの SceneData.mods を入れ替える。
+    //   終わったら戻すので、出力（apply_mods_except）と MIDI はいつも出力中のシーンの Mod を使う
+    fn with_view_mods<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let swap = (self.project.mods_per_scene && !self.viewing_active()).then(|| self.view_index());
+        if let Some(i) = swap {
+            std::mem::swap(&mut self.project.mods, &mut self.project.scenes[i].mods);
+        }
+        let r = f(self);
+        if let Some(i) = swap {
+            std::mem::swap(&mut self.project.mods, &mut self.project.scenes[i].mods);
+        }
+        r
+    }
+
+    // A/B に Active を出しているか（false = Standby を出している。プレイヤー・合成は Active のものなので使えない）
+    fn viewing_active(&self) -> bool {
+        self.view_index() == self.active_index()
     }
 
     fn asset_name(&self, id: AssetId) -> String {
@@ -1028,16 +1075,32 @@ impl GiockieTestApp {
                 add_mod_spot(&mut self.midi_spots, ui, r.rect, target);
             });
             // A出力 / B出力
+            //   Standby を A/B に出している時は、そのシーンの小さいプレビュー（update_preview）を出す。見出しは黄色でシーン名付き
             ui.vertical(|ui| {
-                ui.label("A出力");
-                monitor(ui, egui::vec2(144.0, 81.0), self.outputs.a_out, "A");
-                ui.label("B出力");
-                monitor(ui, egui::vec2(144.0, 81.0), self.outputs.b_out, "B");
+                let (a, b, label) = if self.viewing_active() {
+                    (self.outputs.a_out, self.outputs.b_out, None)
+                } else {
+                    let name = self.project.scenes[self.view_index()].name.clone();
+                    (self.preview_outputs.a_out, self.preview_outputs.b_out, Some(name))
+                };
+                let head = |ui: &mut egui::Ui, side: &str| match &label {
+                    None => {
+                        ui.label(format!("{side}出力"));
+                    }
+                    Some(name) => {
+                        ui.colored_label(C_WARN, format!("{side}（{name}）"))
+                            .on_hover_text("Standby のシーンのプレビュー（小さい解像度・1秒10枚）。出力には出ていない");
+                    }
+                };
+                head(ui, "A");
+                monitor(ui, egui::vec2(144.0, 81.0), a, "A");
+                head(ui, "B");
+                monitor(ui, egui::vec2(144.0, 81.0), b, "B");
             });
             ui.separator();
             self.effect_panel(ui);
             ui.separator();
-            self.mod_panel(ui);
+            self.with_view_mods(|s| s.mod_panel(ui));
         });
     }
 
@@ -1091,7 +1154,7 @@ impl GiockieTestApp {
     // 選択中のトラックのエフェクト
     //   タブ（左から順にかかる）＋[+]。タブの中身：エフェクト選択ボタン・MIX・×、その下にパラメーターの横フェーダー（ここだけスクロール）
     fn track_effect_panel(&mut self, ui: &mut egui::Ui) {
-        let idx = self.active_index();
+        let idx = self.view_index();
         let (side, t) = (self.ui_sel.selected_deck, self.ui_sel.selected_track as usize);
         let Some(track) = self.project.scenes[idx].deck(side).tracks.get(t) else { return };
         let locked = track.locked;
@@ -1289,7 +1352,7 @@ impl GiockieTestApp {
         }
         let Some(kind) = chosen else { return };
         self.fx_picker = None;
-        let idx = self.active_index();
+        let idx = self.view_index();
         let (side, t) = (self.ui_sel.selected_deck, self.ui_sel.selected_track as usize);
         match pick {
             FxPick::Add => {
@@ -1380,6 +1443,15 @@ impl GiockieTestApp {
                 }
             });
 
+            // シーンごとの時は、どのシーンの Mod かを出す（A/B に出しているシーンの分。Standby の Mod は切り替えるまで動かない）
+            if self.project.mods_per_scene {
+                let name = &self.project.scenes[self.view_index()].name;
+                if self.viewing_active() {
+                    ui.weak(format!("{name} の Mod"));
+                } else {
+                    ui.colored_label(C_WARN, format!("{name} の Mod（切り替えると動く）"));
+                }
+            }
             if self.project.mods.is_empty() {
                 ui.weak("（Mod なし。+ で足す）");
                 return;
@@ -1766,7 +1838,7 @@ impl GiockieTestApp {
             }
             MidiTarget::Scene(i) => {
                 if let Some(id) = self.project.scenes.get(i as usize).map(|s| s.id) {
-                    self.on_scene_clicked(id);
+                    self.on_scene_midi(id);
                 }
             }
             MidiTarget::Tap => {
@@ -1812,7 +1884,8 @@ impl GiockieTestApp {
 
     // そざい setting：選択中のブロックの個別設定
     fn asset_setting_panel(&mut self, ui: &mut egui::Ui) {
-        let idx = self.active_index();
+        let idx = self.view_index();
+        let viewing_active = self.viewing_active();
         let sel = &self.ui_sel;
         let (side, track, slot) = (
             sel.selected_deck,
@@ -1828,7 +1901,7 @@ impl GiockieTestApp {
         let shader_status = self
             .renderer
             .as_ref()
-            .filter(|_| is_shader && playing)
+            .filter(|_| is_shader && playing && viewing_active) // Standby を出している時は合成していないので無し
             .and_then(|r| r.shader_status(side, track));
         let can_measure = self.renderer.as_ref().is_some_and(|r| r.can_measure_gpu());
         let out = (self.settings.output_width, self.settings.output_height);
@@ -2011,7 +2084,9 @@ impl GiockieTestApp {
         let blink_on = (ui.input(|i| i.time) * 3.0) as i64 % 2 == 0;
         ui.horizontal(|ui| {
             let mut clicked = None;
+            let mut double_clicked = None;
             let mut release = false;
+            let view_id = self.project.scenes[self.view_index()].id;
             for (si, scene) in self.project.scenes.iter().enumerate() {
                 let is_active = scene.id == self.project.active_scene;
                 let standby = self.standby.as_ref().filter(|s| s.scene == scene.id);
@@ -2023,11 +2098,16 @@ impl GiockieTestApp {
                     (_, Some(LoadPhase::Ready)) => "S",
                     _ => "□",
                 };
+                // 選択の色 = A/B に出しているシーン。■ = 出力中（Active）、S = Standby
                 let r = ui
-                    .selectable_label(is_active, format!("{mark} {}", scene.name))
-                    .on_hover_text("クリック：Standby に読み込み / S点灯をクリック：切り替え\n右クリック：Standby 解除");
+                    .selectable_label(scene.id == view_id, format!("{mark} {}", scene.name))
+                    .on_hover_text(
+                        "クリック：A/B に出して Standby に読み込み（出力はそのまま。編集できる）\nダブルクリック：出力を切り替え\n右クリック：Standby 解除",
+                    );
                 add_mod_spot(&mut self.midi_spots, ui, r.rect, MidiTarget::Scene(si as u8));
-                if r.clicked() {
+                if r.double_clicked() {
+                    double_clicked = Some(scene.id);
+                } else if r.clicked() {
                     clicked = Some(scene.id);
                 }
                 if r.secondary_clicked() && standby.is_some() {
@@ -2037,16 +2117,26 @@ impl GiockieTestApp {
             if ui.button("+").clicked() {
                 let id = SceneId(self.project.scenes.iter().map(|s| s.id.0).max().unwrap_or(0) + 1);
                 let name = format!("シーン{}", self.project.scenes.len() + 1);
-                self.project.scenes.push(SceneData::new(id, &name));
+                let mut scene = SceneData::new(id, &name);
+                if self.project.mods_per_scene {
+                    scene.mods = vec![ModData::new_manual(ModId(1))]; // 新しいプロジェクトと同じく Mod1 だけ
+                }
+                self.project.scenes.push(scene);
             }
             if release {
-                // Drop でメモリ解放
-                self.standby = None;
-                self.standby_rx = None;
-                self.standby_play = None;
+                self.release_standby();
             }
             if let Some(id) = clicked {
                 self.on_scene_clicked(id);
+            }
+            if let Some(id) = double_clicked {
+                self.on_scene_double_clicked(id);
+            }
+            // Standby を出している時は、出力しているシーンの名前を出す（編集しても出力は変わらない）
+            if view_id != self.project.active_scene {
+                let live = &self.active_scene().name;
+                ui.colored_label(C_WARN, format!("出力中：{live}"))
+                    .on_hover_text("A/B は Standby のシーンを表示中。ダブルクリックで出力に切り替え");
             }
 
             // 右寄せで BPM バー
@@ -2104,40 +2194,90 @@ impl GiockieTestApp {
         });
     }
 
-    // シーンタブを押した時（仕様書 2. の遷移ルール）
+    // シーンタブをクリックした時：A/B にそのシーンを出して、Standby に裏読み込み（出力は変えない）
+    //   Active のタブ → A/B を Active に戻すだけ（Standby はそのまま）
+    //   別のシーンが Standby だった → そちらは解除して、こちらを読み込む
     fn on_scene_clicked(&mut self, id: SceneId) {
+        if id == self.project.active_scene {
+            self.view_scene = None;
+            return;
+        }
+        self.view_scene = Some(id);
+        self.start_standby(id);
+    }
+
+    // シーンタブをダブルクリックした時：出力をそのシーンに切り替える
+    //   読み込み済み（S 点灯）ならすぐ、読み込み中（S 点滅）なら読み込めたら切り替える
+    fn on_scene_double_clicked(&mut self, id: SceneId) {
         if id == self.project.active_scene {
             return;
         }
-        match &self.standby {
-            // Standby なし → そのシーンを裏読み込み開始（S 点滅）
-            None => {
-                let Some(scene) = self.project.scenes.iter().find(|s| s.id == id).cloned() else {
-                    return;
-                };
-                self.standby_rx = Some(start_standby_preload(
-                    scene,
-                    self.project.assets.clone(),
-                    self.workspace_dir.clone(),
-                ));
-                self.standby = Some(StandbySlot {
-                    scene: id,
-                    phase: LoadPhase::Loading,
-                });
-            }
-            // 準備完了の S を押した → Active と入れ替え
-            Some(s) if s.scene == id && matches!(s.phase, LoadPhase::Ready) => {
-                self.project.active_scene = id;
-                self.standby = None;
-                self.status_text = "シーンを切り替えました".to_owned();
-                // Standby で先読みしたプレイヤー群を Active に差し替える（古い方は Drop で止まる）
-                self.play = self.standby_play.take().unwrap_or_default();
-            }
-            Some(s) if s.scene == id => {} // 点滅中は待つ
-            Some(_) => {
-                self.status_text = "先に Standby を解除してください（右クリック）".to_owned()
-            }
+        self.start_standby(id);
+        if self.standby.as_ref().is_some_and(|s| s.scene == id && matches!(s.phase, LoadPhase::Ready)) {
+            self.switch_to_standby();
+        } else {
+            self.pending_switch = Some(id);
+            self.status_text = "読み込み中…読み込めたら切り替えます".to_owned();
         }
+    }
+
+    // MIDI のシーンボタン（パッドを1回押す操作なので、前と同じ2段階）：
+    //   1回目で Standby に読み込み、S 点灯中にもう一度押すと切り替え。A/B の表示は変えない
+    fn on_scene_midi(&mut self, id: SceneId) {
+        if id == self.project.active_scene {
+            return;
+        }
+        if self.standby.as_ref().is_some_and(|s| s.scene == id && matches!(s.phase, LoadPhase::Ready)) {
+            self.switch_to_standby();
+        } else {
+            self.start_standby(id);
+        }
+    }
+
+    // そのシーンを Standby に裏読み込み（S 点滅）。もう読み込んでいれば何もしない
+    fn start_standby(&mut self, id: SceneId) {
+        if self.standby.as_ref().is_some_and(|s| s.scene == id) {
+            return;
+        }
+        let Some(scene) = self.project.scenes.iter().find(|s| s.id == id).cloned() else {
+            return;
+        };
+        self.release_standby(); // 別のシーンの Standby は解除
+        self.standby_rx = Some(start_standby_preload(
+            scene,
+            self.project.assets.clone(),
+            self.workspace_dir.clone(),
+        ));
+        self.standby = Some(StandbySlot {
+            scene: id,
+            phase: LoadPhase::Loading,
+        });
+    }
+
+    // Standby を解除（右クリック・別のシーンを読む時）。A/B に出していたら Active に戻す
+    //   プレイヤーを止める（ffmpeg の終了待ち）のは別スレッドで（ここで待つと画面が止まる）
+    fn release_standby(&mut self) {
+        let Some(s) = self.standby.take() else { return };
+        if self.view_scene == Some(s.scene) {
+            self.view_scene = None;
+        }
+        if self.pending_switch == Some(s.scene) {
+            self.pending_switch = None;
+        }
+        self.standby_rx = None; // 読み込み中なら、届いた結果はスレッドの中で捨てられる
+        drop_in_background(self.standby_play.take());
+    }
+
+    // 読み込み済みの Standby を出力に切り替える
+    fn switch_to_standby(&mut self) {
+        let Some(s) = self.standby.take() else { return };
+        self.project.switch_active_scene(s.scene); // Mod がシーンごとの時は Mod も入れ替わる
+        self.view_scene = None; // A/B は新しい Active（= 今まで出していた Standby）
+        self.pending_switch = None;
+        self.status_text = "シーンを切り替えました".to_owned();
+        // 先読みしたプレイヤー群を Active に差し替える。古い方を止める・解放するのは別スレッドで後から
+        let old = std::mem::replace(&mut self.play, self.standby_play.take().unwrap_or_default());
+        drop_in_background(Some(old));
     }
 
     fn poll_standby(&mut self) {
@@ -2151,11 +2291,18 @@ impl GiockieTestApp {
                 {
                     s.phase = LoadPhase::Ready;
                     self.standby_play = Some(manager);
+                    if self.pending_switch == Some(scene) {
+                        self.switch_to_standby(); // ダブルクリック済み → 読み込めたのでそのまま切り替え
+                    }
+                } else {
+                    drop_in_background(Some(manager));
                 }
             }
             StandbyResult::Failed { error, .. } => {
                 self.standby = None;
                 self.standby_play = None;
+                self.view_scene = None;
+                self.pending_switch = None;
                 self.status_text = format!("Standby 読み込み失敗: {error}");
             }
         }
@@ -2180,7 +2327,7 @@ impl GiockieTestApp {
     }
 
     fn crossfader(&mut self, ui: &mut egui::Ui, height: f32) {
-        let idx = self.active_index();
+        let idx = self.view_index();
         ui.allocate_ui(egui::vec2(FADER_WIDTH, height), |ui| {
             ui.vertical_centered(|ui| {
                 ui.strong("A");
@@ -2205,7 +2352,7 @@ impl GiockieTestApp {
     }
 
     fn deck_panel(&mut self, ui: &mut egui::Ui, side: DeckSide) {
-        let idx = self.active_index();
+        let idx = self.view_index();
         let visible: Vec<bool> = (0..TRACKS_PER_DECK)
             .map(|t| self.project.scenes[idx].is_track_visible(side, t))
             .collect();
@@ -2355,11 +2502,15 @@ impl GiockieTestApp {
             let from = drag.from;
             let to = if from < gap { gap - 1 } else { gap };
             if from != to {
-                let idx = self.active_index();
+                let idx = self.view_index();
                 self.project.move_track(idx, side, from, to);
-                self.play.move_track(side, from, to);
-                if let Some(r) = &mut self.renderer {
-                    r.move_track(side, from, to);
+                if self.viewing_active() {
+                    self.play.move_track(side, from, to);
+                    if let Some(r) = &mut self.renderer {
+                        r.move_track(side, from, to);
+                    }
+                } else if let Some(p) = &mut self.standby_play {
+                    p.move_track(side, from, to); // Standby を出している時は先読みのプレイヤーを付け替える
                 }
                 if self.ui_sel.selected_deck == side {
                     self.ui_sel.selected_track =
@@ -2377,7 +2528,7 @@ impl GiockieTestApp {
         t: usize,
         visible: bool,
     ) -> egui::Rect {
-        let idx = self.active_index();
+        let idx = self.view_index();
         let n_slots = self.project.scenes[idx].visible_slots as usize;
         let is_sel_track =
             self.ui_sel.selected_deck == side && self.ui_sel.selected_track as usize == t;
@@ -2947,6 +3098,7 @@ impl GiockieTestApp {
             return;
         };
 
+        self.project.store_active_mods(); // Mod がシーンごとの時、出力中のシーンの Mod をそのシーンに書き戻してから保存
         match crate::backend::project::save_zip(&self.project, &self.workspace_dir, &save_path) {
             Ok(()) => {
                 self.status_text = format!("保存完了: {}", save_path.display());
@@ -2976,6 +3128,8 @@ impl GiockieTestApp {
         self.standby = None;
         self.standby_rx = None;
         self.standby_play = None;
+        self.view_scene = None;
+        self.pending_switch = None;
         self.play = PlayManager::new();
 
         match crate::backend::project::load_zip(&zip_path, &self.workspace_dir) {
@@ -2986,6 +3140,9 @@ impl GiockieTestApp {
                 self.shader_asset_state.clear(); // [FX] のサムネは次のフレームで頼み直す
                 if let Some(r) = &mut self.renderer {
                     r.reset_assets(); // 素材の番号が振り直されるので、作ったシェーダーを捨てる
+                }
+                if let Some(r) = &mut self.preview {
+                    r.reset_assets(); // プレビュー用も同じ
                 }
                 self.project = loaded;
                 self.start_reload_thumbs(); // [Vid][Pic] のサムネを作り直す（[FX] は poll_shader_thumbs が頼み直す）
@@ -3152,6 +3309,7 @@ impl GiockieTestApp {
                         SettingsTab::MasterEffects,
                         "マスターエフェクト",
                     );
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Project, "プロジェクト");
                 });
                 ui.separator();
                 match self.settings_tab {
@@ -3160,6 +3318,7 @@ impl GiockieTestApp {
                     SettingsTab::Midi => self.settings_midi(ui),
                     SettingsTab::Link => self.settings_link(ui),
                     SettingsTab::MasterEffects => self.settings_master_effects(ui),
+                    SettingsTab::Project => self.settings_project(ui),
                 }
             });
         if self.settings_open && !open {
@@ -3724,6 +3883,29 @@ impl GiockieTestApp {
         }
     }
 
+    // [プロジェクト] このプロジェクトの設定（.giockie に保存される）
+    fn settings_project(&mut self, ui: &mut egui::Ui) {
+        ui.weak("このプロジェクトの設定（プロジェクトに保存されます）");
+        ui.add_space(4.0);
+        let mut per_scene = self.project.mods_per_scene;
+        if ui
+            .checkbox(&mut per_scene, "Mod（LFO）とアサインをシーンごとに持つ")
+            .on_hover_text(
+                "オフ：Mod は全シーン共通。切り替えても同じ Mod が新しいシーンの同じ所を動かし続ける\n\
+                 オン：シーンごとに別の Mod。切り替えるとそのシーンの Mod に変わる",
+            )
+            .changed()
+        {
+            self.project.set_mods_per_scene(per_scene);
+            self.mod_tab = 0;
+        }
+        ui.weak(if per_scene {
+            "オンにした時は、今の Mod が全シーンに写されます。mod パネルに出るのは出力中のシーンの Mod です"
+        } else {
+            "オフにすると、出力中のシーンの Mod が全シーン共通になります（ほかのシーンの Mod は消えます）"
+        });
+    }
+
     fn settings_master_effects(&mut self, ui: &mut egui::Ui) {
         ui.weak("このプロジェクトの Efect（Master）に並ぶもの。プリセットの中身を写して保存します");
         ui.add_space(4.0);
@@ -3855,6 +4037,52 @@ impl GiockieTestApp {
         }
     }
 
+    // Standby を A/B に出している時の A出力・B出力プレビュー
+    //   小さい解像度（PREVIEW_W × PREVIEW_H）で、1秒に PREVIEW_FPS 回だけ合成する（重くしないため）
+    //   絵は先読み中の standby_play から取る（Standby は前もって再生しているので、動画を読む負荷は増えない）
+    fn update_preview(&mut self, ctx: &egui::Context) {
+        const PREVIEW_W: u32 = 256;
+        const PREVIEW_H: u32 = 144;
+        const PREVIEW_FPS: f64 = 10.0;
+        let showing = !self.viewing_active()
+            && self
+                .standby
+                .as_ref()
+                .is_some_and(|s| Some(s.scene) == self.view_scene && matches!(s.phase, LoadPhase::Ready));
+        if !showing {
+            self.preview_outputs = RenderOutputs::default();
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let since = now - self.preview_last;
+        if since < 1.0 / PREVIEW_FPS {
+            return;
+        }
+        self.preview_last = now;
+        let Some(play) = &self.standby_play else { return };
+        let frames = play.collect_frames(); // 溜まっている中の最新の1枚だけ（間の絵は捨てる）
+        if self.preview.is_none() {
+            self.preview = self.renderer.as_ref().map(|r| r.new_preview(PREVIEW_W, PREVIEW_H));
+        }
+        let idx = self.view_index();
+        let Some(preview) = &mut self.preview else { return };
+        let input = RenderInput {
+            scene: &self.project.scenes[idx],
+            master_effects: &self.project.master_effects,
+            master_opacity: self.project.master_opacity,
+            time_sec: now as f32,
+            assets: &self.project.assets,
+            workspace: &self.workspace_dir,
+            beat: self.beat.total_beats,
+            bpm: self.project.bpm,
+            bar_beats: self.settings.link_quantum,
+            dt_sec: since.min(1.0) as f32,
+            shader_max_height: self.settings.shader_max_height,
+        };
+        self.preview_outputs = preview.render_frame(&input, frames);
+        let _ = preview.take_shader_errors(); // エラーのお知らせは出力の合成の方で出すので、ここでは捨てる
+    }
+
     // 映像の毎フレーム処理：再生するトラックを合わせる → 最新フレームを回収 → GPU で合成（render.rs）
     fn update_video(&mut self, ctx: &egui::Context) {
         let idx = self.active_index();
@@ -3862,12 +4090,24 @@ impl GiockieTestApp {
         self.play
             .sync_scene(scene, &self.project.assets, &self.workspace_dir);
         let frames = self.play.collect_frames();
+        // Standby（読み込み済み）：A/B で編集したら先読みのプレイヤーも合わせる（切り替えた瞬間に読み直さないため）
+        let standby_scene = self
+            .standby
+            .as_ref()
+            .filter(|s| matches!(s.phase, LoadPhase::Ready))
+            .and_then(|s| self.project.scenes.iter().find(|sc| sc.id == s.scene));
+        if let (Some(sc), Some(p)) = (standby_scene, &mut self.standby_play) {
+            p.sync_scene(sc, &self.project.assets, &self.workspace_dir);
+        }
 
         let Some(renderer) = &mut self.renderer else {
             self.outputs = RenderOutputs::default();
             return;
         };
         renderer.set_output_size(self.settings.output_width, self.settings.output_height);
+        if let Some(sc) = standby_scene {
+            renderer.prewarm_effects(sc); // Standby のシーンで使うエフェクトを前もって作る（1フレーム1つ）
+        }
         let input = RenderInput {
             scene,
             master_effects: &self.project.master_effects,
@@ -3953,6 +4193,7 @@ impl eframe::App for GiockieTestApp {
         self.show_notices(&ctx);
         self.settings_window(&ctx);
         self.update_video(&ctx);
+        self.update_preview(&ctx);
         self.fullscreen_output(&ctx);
         ctx.request_repaint(); // BPM ランプと S 点滅のため常に再描画
 
@@ -3999,7 +4240,7 @@ impl eframe::App for GiockieTestApp {
         });
 
         // 全部描いた後（アサインできる場所が出そろってから）
-        self.listen_overlay(&ctx);
+        self.with_view_mods(|s| s.listen_overlay(&ctx));
         self.midi_overlay(&ctx);
         self.effect_picker(&ctx);
     }
